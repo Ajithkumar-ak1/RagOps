@@ -26,6 +26,8 @@ class _FakeGroqRejectingNClient:
 class _MockEmbedder:
     """Deterministic embedder where semantically related strings have high cosine similarity."""
 
+    model_name = "mock-embedder"
+
     async def embed_query(self, text: str) -> list[float]:
         return self._vec(text)
 
@@ -53,6 +55,17 @@ async def test_1_call_accounting_and_estimate_within_10_percent() -> None:
 
     proj = await db["projects"].insert_one({"owner_id": "u1", "name": "P"})
     pid = str(proj.inserted_id)
+    await db["chunks"].insert_one(
+        {
+            "owner_id": "u1",
+            "project_id": pid,
+            "document_id": "d1",
+            "filename": "arch.md",
+            "chunk_index": 0,
+            "content": "The platform has 9 feature modules and uses 768 embedding dimension.",
+            "embedding": [0.9, 0.3, 0.1, 0.0],
+        }
+    )
     ds = await svc.eval_repo.create_dataset(
         {
             "owner_id": "u1",
@@ -82,14 +95,55 @@ async def test_1_call_accounting_and_estimate_within_10_percent() -> None:
         str(ds["_id"]),
         metrics=["faithfulness", "answer_relevancy", "key_fact_recall"],
     )
-    await svc.execute_evaluation_job(
-        user_ctx=user,
-        project_id=pid,
-        evaluation_id=ev.id,
-        test_cases=cases,
-        job_id=job_id,
-        embedder=_MockEmbedder(),  # type: ignore[arg-type]
-    )
+    import app.services.evaluation_service as eval_mod
+    from app.rag.pipeline import PipelineRunResult
+    from app.rag.retriever import RetrievedChunk
+
+    async def fake_rag_run(self: Any, **kwargs: Any) -> PipelineRunResult:
+        return PipelineRunResult(
+            answer="The platform has 9 feature modules and uses 768 embedding dimension.",
+            citations=[],
+            trace_id="trace-1",
+            provider="groq",
+            model="offline-model",
+            latency_ms=15,
+            status="ok",
+            retrieved_chunks=[
+                RetrievedChunk(
+                    chunk_id="c1",
+                    document_id="d1",
+                    filename="arch.md",
+                    page=None,
+                    content="The platform has 9 feature modules and uses 768 embedding dimension.",
+                    dense_rank=1,
+                    bm25_rank=None,
+                    fused_score=0.95,
+                    chunk_index=0,
+                )
+            ],
+            prompt_tokens=100,
+            completion_tokens=20,
+            total_tokens=120,
+            fallback_used=False,
+            fallback_reason=None,
+            blocked=False,
+            error=None,
+            llm_calls=1,
+        )
+
+    orig_run = eval_mod.RAGPipeline.run
+    eval_mod.RAGPipeline.run = fake_rag_run  # type: ignore[method-assign]
+    try:
+        await svc.execute_evaluation_job(
+            user_ctx=user,
+            project_id=pid,
+            evaluation_id=ev.id,
+            test_cases=cases,
+            job_id=job_id,
+            embedder=_MockEmbedder(),  # type: ignore[arg-type]
+        )
+    finally:
+        eval_mod.RAGPipeline.run = orig_run  # type: ignore[method-assign]
     run = await svc.get_run("u1", ev.id)
     actual_calls = run.metrics.total_llm_calls
     assert abs(actual_calls - est.estimated_total_calls) / est.estimated_total_calls <= 0.10
@@ -186,6 +240,17 @@ async def test_4_key_facts_upload_and_pass_fail_rule() -> None:
     svc = EvaluationService(db, settings)  # type: ignore[arg-type]
     proj = await db["projects"].insert_one({"owner_id": "u1", "name": "P"})
     pid = str(proj.inserted_id)
+    await db["chunks"].insert_one(
+        {
+            "owner_id": "u1",
+            "project_id": pid,
+            "document_id": "d1",
+            "filename": "arch.md",
+            "chunk_index": 0,
+            "content": "The platform has 9 feature modules and uses 768 embedding dimension.",
+            "embedding": [0.9, 0.3, 0.1, 0.0],
+        }
+    )
 
     csv_bytes = (
         "question,reference_answer,key_facts\n"

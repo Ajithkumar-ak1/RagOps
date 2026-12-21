@@ -1,0 +1,97 @@
+[project]
+name = "ragops-server"
+version = "0.1.0"
+description = "RAGOps pre-deployment workbench backend"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "email-validator>=2.2.0,<3.0.0",
+    "pymongo>=4.10.0,<5.0.0",
+    "argon2-cffi>=23.1.0,<26.0.0",
+    "PyJWT>=2.9.0,<3.0.0",
+    "cryptography>=51.0.1,<52.0.0",
+    "slowapi>=0.1.9,<1.0.0",
+    "python-multipart>=0.0.12,<1.0.0",
+    "python-magic-bin>=0.4.14; sys_platform == 'win32'",
+    "python-magic>=0.4.27; sys_platform != 'win32'",
+    "tenacity>=9.0.0,<10.0.0",
+    "httpx>=0.27.0,<1.0.0",
+    "pypdf>=5.0.0,<7.0.0",
+    "langchain-text-splitters>=0.3.0,<2.0.0",
+    "rank-bm25>=0.2.2,<1.0.0",
+    "numpy>=1.26.0,<3.0.0",
+    "google-genai>=1.0.0,<2.0.0",
+    "groq>=0.11.0,<2.0.0",
+    "ragas>=0.2.0,<1.0.0",
+    "langchain-groq>=0.2.0,<2.0.0",
+    "presidio-analyzer>=2.2.355,<3.0.0",
+    "presidio-anonymizer>=2.2.355,<3.0.0",
+    "spacy>=3.7.0,<4.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<10.0.0",
+    "pytest-asyncio>=0.24.0,<2.0.0",
+    "pytest-cov>=6.0.0,<8.0.0",
+    "ruff>=0.7.0,<1.0.0",
+    "mypy>=1.13.0,<2.0.0",
+    "pre-commit>=4.0.0,<5.0.0",
+    "playwright>=1.48.0,<2.0.0",
+    "types-requests>=2.32.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning:pydantic.*",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["app", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+plugins = ["pydantic.mypy"]
+mypy_path = "."
+
+[[tool.mypy.overrides]]
+module = [
+    "pymongo.*",
+    "bson.*",
+    "slowapi.*",
+    "magic.*",
+    "rank_bm25.*",
+    "presidio_analyzer.*",
+    "presidio_anonymizer.*",
+    "spacy.*",
+    "ragas.*",
+    "langchain_groq.*",
+    "langchain_text_splitters.*",
+    "argon2.*",
+    "groq.*",
+    "google.genai.*",
+]
+ignore_missing_imports = true

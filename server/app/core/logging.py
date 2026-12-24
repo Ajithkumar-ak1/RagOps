@@ -91,13 +91,62 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str)
 
 
-def configure_logging(level: str = "INFO") -> None:
+class DevFormatter(logging.Formatter):
+    _SKIP = frozenset(
+        {
+            "name",
+            "msg",
+            "args",
+            "levelname",
+            "levelno",
+            "pathname",
+            "filename",
+            "module",
+            "exc_info",
+            "exc_text",
+            "stack_info",
+            "lineno",
+            "funcName",
+            "created",
+            "msecs",
+            "relativeCreated",
+            "thread",
+            "threadName",
+            "processName",
+            "process",
+            "message",
+            "taskName",
+        }
+    )
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = datetime.now(UTC).strftime("%H:%M:%S")
+        msg = redact_value("message", record.getMessage())
+        extras = [
+            f"{k}={redact_value(k, v)}"
+            for k, v in record.__dict__.items()
+            if k not in self._SKIP and v is not None
+        ]
+        rid = request_id_var.get()
+        if rid:
+            extras.insert(0, f"req={rid[:8]}")
+        suffix = f" | {' '.join(extras)}" if extras else ""
+        line = f"{ts} {record.levelname:<5} [{record.name}] {msg}{suffix}"
+        if record.exc_info:
+            line += "\n" + self.formatException(record.exc_info)
+        return line
+
+
+def configure_logging(level: str = "INFO", env: str = "development") -> None:
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
     handler = logging.StreamHandler()
-    handler.setFormatter(JsonFormatter())
+    handler.setFormatter(JsonFormatter() if env == "production" else DevFormatter())
     root.handlers.clear()
     root.addHandler(handler)
+    # Silence noisy HTTP/SDK info chatter; keep warnings and errors
+    for noisy in ("httpx", "httpcore", "google_genai", "google_genai.models"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> logging.Logger:

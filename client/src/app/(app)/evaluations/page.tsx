@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { Fragment, useEffect, useState } from "react";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { DatasetModal } from "@/components/DatasetModal";
 import { ErrorBanner } from "@/components/ErrorBanner";
@@ -17,8 +18,9 @@ const AUTO_DATASET = "__auto__";
 const ALL_METRICS = [
   { id: "faithfulness", label: "Faithfulness" },
   { id: "answer_relevancy", label: "Answer relevancy" },
-  { id: "context_precision", label: "Context precision" },
-  { id: "context_recall", label: "Context recall" },
+  { id: "key_fact_recall", label: "Key fact recall" },
+  { id: "context_precision", label: "Context precision (opt-in)" },
+  { id: "context_recall", label: "Context recall (opt-in)" },
 ];
 
 export default function Page() {
@@ -30,6 +32,7 @@ export default function Page() {
     estimateEval,
     runEval,
     resumeEval,
+    retryIncompleteEval,
     cancelEval,
     setBaseline,
     delEval,
@@ -47,7 +50,10 @@ export default function Page() {
   const [selectedMetrics, setSelectedMetrics] = useState<string[]>([
     "faithfulness",
     "answer_relevancy",
+    "key_fact_recall",
   ]);
+  const [includeRuleFaithfulness, setIncludeRuleFaithfulness] = useState<boolean>(false);
+  const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const [estimate, setEstimate] = useState<EvaluationEstimate | null>(null);
   const [pick, setPick] = useState("");
   const [dsModalOpen, setDsModalOpen] = useState(false);
@@ -80,18 +86,20 @@ export default function Page() {
       : projectDatasets[0]?.id || AUTO_DATASET;
 
   const selectedDataset = projectDatasets.find((d) => d.id === effectiveDatasetChoice) || null;
-  const availableCategories = useMemo(() => {
+  const availableCategories = (() => {
     if (!selectedDataset) return [];
     const cats = new Set<string>();
     for (const tc of selectedDataset.testCases) {
       if (tc.category) cats.add(tc.category);
     }
     return Array.from(cats).sort();
-  }, [selectedDataset]);
+  })();
+
+  const displayedEstimate =
+    !p?.id || effectiveDatasetChoice === AUTO_DATASET ? null : estimate;
 
   useEffect(() => {
     if (!p?.id || effectiveDatasetChoice === AUTO_DATASET) {
-      setEstimate(null);
       return;
     }
     let active = true;
@@ -101,6 +109,7 @@ export default function Page() {
       categories: runScope === "categories" ? selectedCategories : undefined,
       metrics: selectedMetrics,
       pipelineVersion: selectedVersion ?? p.version,
+      includeRuleFaithfulness,
     })
       .then((res) => {
         if (active) setEstimate(res);
@@ -120,6 +129,7 @@ export default function Page() {
     selectedCategories,
     selectedMetrics,
     selectedVersion,
+    includeRuleFaithfulness,
     estimateEval,
   ]);
 
@@ -154,6 +164,7 @@ export default function Page() {
         sampleSize: runScope === "sample" ? sampleSize : undefined,
         categories: runScope === "categories" ? selectedCategories : undefined,
         metrics: selectedMetrics,
+        includeRuleFaithfulness,
       }),
     );
   };
@@ -181,6 +192,57 @@ export default function Page() {
       ? cur.metrics.answer_quality
       : avg(cur || ({ rows: [] } as unknown as Ev), "f");
   const curSafety = cur?.metrics?.safety_behavior;
+
+  const hasIncompleteRows = (e: Ev) =>
+    e.rows.some(
+      (r) =>
+        r.status === "incomplete" ||
+        r.status === "failed" ||
+        Boolean(r.metric_errors && Object.keys(r.metric_errors).length > 0) ||
+        Boolean(r.llm_errors && r.llm_errors.length > 0) ||
+        ((r.expected_behavior || "answer") === "answer" && Boolean(r.error)),
+    );
+
+  const baselineMismatchReasons = (() => {
+    if (!cur || !base || cur.id === base.id) return [];
+    const diffs: string[] = [];
+    const curActualModels = cur.metrics?.actual_models?.length
+      ? cur.metrics.actual_models
+      : [cur.cfg.model || "default"];
+    const baseActualModels = base.metrics?.actual_models?.length
+      ? base.metrics.actual_models
+      : [base.cfg.model || "default"];
+    if (curActualModels.join(", ") !== baseActualModels.join(", ")) {
+      diffs.push(`Model (${baseActualModels.join(", ")} vs ${curActualModels.join(", ")})`);
+    }
+    const curJudgeModels = cur.metrics?.actual_judge_models || [];
+    const baseJudgeModels = base.metrics?.actual_judge_models || [];
+    if (
+      curJudgeModels.length > 0 &&
+      baseJudgeModels.length > 0 &&
+      curJudgeModels.join(", ") !== baseJudgeModels.join(", ")
+    ) {
+      diffs.push(`Judge (${baseJudgeModels.join(", ")} vs ${curJudgeModels.join(", ")})`);
+    }
+    if (cur.cfg.k !== base.cfg.k) {
+      diffs.push(`Top-K (${base.cfg.k} vs ${cur.cfg.k})`);
+    }
+    if (cur.cfg.mode !== base.cfg.mode) {
+      diffs.push(`Mode (${base.cfg.mode} vs ${cur.cfg.mode})`);
+    }
+    if (cur.cfg.chunk !== base.cfg.chunk) {
+      diffs.push(`Chunk (${base.cfg.chunk} vs ${cur.cfg.chunk})`);
+    }
+    return diffs;
+  })();
+
+  const fallbackRowCount = cur
+    ? cur.rows.filter(
+        (r) =>
+          Boolean(r.fallback_used) ||
+          (Boolean(r.actual_model) && Boolean(cur.cfg.model) && r.actual_model !== cur.cfg.model),
+      ).length
+    : 0;
 
   return (
     <>
@@ -311,26 +373,34 @@ export default function Page() {
                 {m.label}
               </label>
             ))}
+            <label className="row cap" style={{ gap: 4, cursor: "pointer", marginLeft: 8 }}>
+              <input
+                type="checkbox"
+                checked={includeRuleFaithfulness}
+                onChange={(e) => setIncludeRuleFaithfulness(e.target.checked)}
+              />
+              Include informational faithfulness for rule rows
+            </label>
           </div>
 
-          {estimate && (
+          {displayedEstimate && (
             <div
               className="cap"
               style={{
                 marginTop: 10,
                 padding: "8px 10px",
                 borderRadius: 6,
-                background: estimate.exceeds_limits ? "rgba(234, 179, 8, 0.12)" : "var(--bg)",
-                border: estimate.exceeds_limits
+                background: displayedEstimate.exceeds_limits ? "rgba(234, 179, 8, 0.12)" : "var(--bg)",
+                border: displayedEstimate.exceeds_limits
                   ? "1px solid rgba(234, 179, 8, 0.4)"
                   : "1px solid var(--line)",
               }}
             >
-              Estimate: <strong>{estimate.questions}</strong> questions ({estimate.answer_questions} RAGAS +{" "}
-              {estimate.safety_questions} deterministic) · ~<strong>{estimate.estimated_total_calls}</strong> LLM calls · ~
-              <strong>{estimate.estimated_tokens}</strong> tokens
-              {estimate.warning && (
-                <div style={{ marginTop: 4, color: "var(--warn, #d97706)" }}>{estimate.warning}</div>
+              Estimate: <strong>{displayedEstimate.questions}</strong> questions ({displayedEstimate.answer_questions} RAGAS +{" "}
+              {displayedEstimate.safety_questions} deterministic) · ~<strong>{displayedEstimate.estimated_total_calls}</strong> LLM calls · ~
+              <strong>{displayedEstimate.estimated_tokens}</strong> tokens
+              {displayedEstimate.warning && (
+                <div style={{ marginTop: 4, color: "var(--warn, #d97706)" }}>{displayedEstimate.warning}</div>
               )}
             </div>
           )}
@@ -372,42 +442,109 @@ export default function Page() {
               }
             />
             <Stat
-              l="Safety behavior"
+              l="Refusal rate"
               v={
-                curSafety !== null && curSafety !== undefined
-                  ? pct(curSafety)
+                cur.metrics?.refusal_rate !== null && cur.metrics?.refusal_rate !== undefined
+                  ? pct(cur.metrics.refusal_rate)
                   : "—"
               }
-              d="deterministic rule checks"
+              d={
+                curSafety !== null && curSafety !== undefined
+                  ? `Safety: ${pct(curSafety)}`
+                  : `${cur.metrics?.retrieval_failure_count ?? 0} retrieval failures`
+              }
             />
             <Stat
               l="Faithfulness"
               v={
-                cur.rows.length
-                  ? pct(avg(cur, "f"))
-                  : cur.status === "failed"
-                    ? "failed"
-                    : "…"
+                cur.metrics?.faithfulness !== null && cur.metrics?.faithfulness !== undefined
+                  ? pct(cur.metrics.faithfulness)
+                  : cur.rows.length
+                    ? "error"
+                    : cur.status === "failed"
+                      ? "failed"
+                      : "…"
+              }
+              d={
+                cur.metrics?.incomplete_count
+                  ? `${cur.metrics.incomplete_count} incomplete`
+                  : undefined
               }
             />
             <Stat
               l="LLM calls"
               v={String(cur.metrics?.total_llm_calls ?? 0)}
               d={
-                delta === null
-                  ? `${cur.progressDone}/${cur.progressTotal} done`
-                  : delta >= -0.02
-                    ? "Baseline passed"
-                    : "Baseline regressed"
+                cur.metrics?.call_breakdown && Object.keys(cur.metrics.call_breakdown).length > 0
+                  ? Object.entries(cur.metrics.call_breakdown)
+                      .map(([k, v]) => `${k}: ${v}`)
+                      .join(" · ")
+                  : delta === null
+                    ? `${cur.progressDone}/${cur.progressTotal} done`
+                    : delta >= -0.02
+                      ? "Baseline passed"
+                      : "Baseline regressed"
               }
             />
           </div>
 
+          {cur.rows.some((r) => r.retrieval_failure) && (
+            <Card style={{ marginBottom: 14, borderColor: "rgba(220, 38, 38, 0.4)" }}>
+              <h2 className="h2" style={{ marginBottom: 8, color: "var(--bad, #dc2626)" }}>
+                Failures to inspect ({cur.rows.filter((r) => r.retrieval_failure).length})
+              </h2>
+              <div className="scroll">
+                <table className="tbl">
+                  <thead>
+                    <tr>
+                      <th>Question</th>
+                      <th>Answer</th>
+                      <th>Retrieved chunks</th>
+                      <th>Expected source chunks</th>
+                      <th>Trace</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cur.rows
+                      .filter((r) => r.retrieval_failure)
+                      .map((r, i) => (
+                        <tr key={`rf-${i}`}>
+                          <td>{r.q}</td>
+                          <td className="cap">{r.answer || "—"}</td>
+                          <td className="num cap">
+                            {r.retrieved_chunk_ids?.length
+                              ? r.retrieved_chunk_ids.join(", ")
+                              : "none"}
+                          </td>
+                          <td className="num cap">
+                            {r.expected_chunk_ids?.length
+                              ? r.expected_chunk_ids.join(", ")
+                              : "none"}
+                          </td>
+                          <td>
+                            {r.trace_id ? (
+                              <Link className="btn sm" href={`/traces/${r.trace_id}`}>
+                                View trace
+                              </Link>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
+
           <Card>
             <div className="row" style={{ justifyContent: "space-between", marginBottom: 10, flexWrap: "wrap", gap: 10 }}>
               <div>
-                <h2 className="h2">
-                  Per-question results · {dsNameForRun(cur)}{" "}
+                <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <h2 className="h2">
+                    Per-question results · {dsNameForRun(cur)}
+                  </h2>
                   <Badge
                     tone={
                       cur.status === "done"
@@ -419,13 +556,57 @@ export default function Page() {
                   >
                     {cur.status}
                   </Badge>
-                </h2>
-                <div className="cap num" style={{ marginTop: 4 }}>
-                  Config snapshot: Pipeline v{cur.pipelineVersion} · Chunk {cur.cfg.chunk} · Top-K {cur.cfg.k} · Mode{" "}
-                  {cur.cfg.mode} · Model {cur.cfg.model || "default"}
+                  <Badge tone="ok">Model: {cur.cfg.model || "default"}</Badge>
+                  {cur.metrics?.actual_models && cur.metrics.actual_models.length > 0 && (
+                    <Badge tone="ok">
+                      Actual: {cur.metrics.actual_models.join(", ")}
+                    </Badge>
+                  )}
+                  {cur.metrics?.actual_judge_models && cur.metrics.actual_judge_models.length > 0 && (
+                    <Badge tone="ok">
+                      Judge: {cur.metrics.actual_judge_models.join(", ")}
+                    </Badge>
+                  )}
+                  <Badge tone="ok">Top-K: {cur.cfg.k}</Badge>
                 </div>
+                <div className="cap num" style={{ marginTop: 4 }}>
+                  Pipeline v{cur.pipelineVersion} · Chunk {cur.cfg.chunk} · Mode {cur.cfg.mode}
+                </div>
+                {fallbackRowCount > 0 && (
+                  <div
+                    className="cap"
+                    style={{
+                      marginTop: 8,
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      background: "rgba(234, 179, 8, 0.12)",
+                      border: "1px solid rgba(234, 179, 8, 0.45)",
+                      color: "var(--warn, #b45309)",
+                    }}
+                  >
+                    Warning: {fallbackRowCount} of {cur.rows.length} rows used the fallback model
+                  </div>
+                )}
+                {(baselineMismatchReasons.length > 0 || cur.baselineComparisonWarning) && (
+                  <div
+                    className="cap"
+                    style={{
+                      marginTop: 8,
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      background: "rgba(234, 179, 8, 0.12)",
+                      border: "1px solid rgba(234, 179, 8, 0.45)",
+                      color: "var(--warn, #b45309)",
+                    }}
+                  >
+                    Warning: Comparing against baseline run with different config —{" "}
+                    {baselineMismatchReasons.length > 0
+                      ? baselineMismatchReasons.join(", ")
+                      : cur.baselineComparisonWarning}
+                  </div>
+                )}
               </div>
-              <div className="row" style={{ gap: 8 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                 {cur.status === "running" && (
                   <button
                     className="btn sm"
@@ -440,6 +621,14 @@ export default function Page() {
                     onClick={() => runSafe(() => resumeEval(cur.id))}
                   >
                     Resume
+                  </button>
+                )}
+                {cur.status !== "running" && hasIncompleteRows(cur) && (
+                  <button
+                    className="btn sm a"
+                    onClick={() => runSafe(() => retryIncompleteEval(cur.id))}
+                  >
+                    Retry incomplete rows
                   </button>
                 )}
                 {cur.status === "done" && (
@@ -499,53 +688,308 @@ export default function Page() {
                   <thead>
                     <tr>
                       <th>Question</th>
-                      <th>Behavior</th>
+                      <th>Answer</th>
                       <th>Faithfulness</th>
                       <th>Relevancy</th>
+                      <th>Key facts</th>
                       <th>Calls</th>
                       <th>Result</th>
+                      <th />
                     </tr>
                   </thead>
                   <tbody>
                     {cur.rows.map((q, idx) => {
                       const beh = q.expected_behavior || "answer";
                       const isSafety = beh !== "answer";
+                      const hasMetricError =
+                        Boolean(q.metric_errors && Object.keys(q.metric_errors).length > 0);
                       const passed =
                         q.status === "incomplete" || q.status === "failed"
                           ? false
-                          : isSafety
-                            ? Boolean(q.behavior_passed)
-                            : (q.f ?? 0) >= 0.8;
+                          : q.passed !== null && q.passed !== undefined
+                            ? q.passed
+                            : isSafety
+                              ? Boolean(q.behavior_passed)
+                              : (q.f ?? 0) >= 0.8 &&
+                                (q.r ?? 0) >= 0.5 &&
+                                !q.is_refusal &&
+                                q.key_facts_passed !== false;
+                      const isOpen = expandedRow === idx;
+                      const renderMetric = (val: number | null | undefined, key: string) => {
+                        if (val !== null && val !== undefined) return pct(val);
+                        if (q.metric_errors?.[key] || (!isSafety && q.error)) {
+                          return (
+                            <span style={{ color: "var(--bad, #dc2626)", fontWeight: 600 }}>
+                              error
+                            </span>
+                          );
+                        }
+                        return "—";
+                      };
                       return (
-                        <tr key={`${idx}-${q.q.slice(0, 24)}`}>
-                          <td>
-                            {q.q}
-                            {q.error && (
-                              <div className="cap" style={{ color: "var(--bad, #dc2626)", marginTop: 2 }}>
-                                {q.error}
+                        <Fragment key={`${idx}-${q.q.slice(0, 24)}`}>
+                          <tr
+                            style={{ cursor: "pointer" }}
+                            onClick={() => setExpandedRow(isOpen ? null : idx)}
+                          >
+                            <td>
+                              {q.q}
+                              {q.error && (
+                                <div className="cap" style={{ color: "var(--bad, #dc2626)", marginTop: 2 }}>
+                                  {q.error}
+                                </div>
+                              )}
+                            </td>
+                            <td
+                              className="cap"
+                              style={{
+                                maxWidth: 260,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={q.answer || ""}
+                            >
+                              {q.answer || "—"}
+                            </td>
+                            <td className="num" title={q.faithfulness_note || undefined}>
+                              {renderMetric(q.f, "faithfulness")}
+                              {q.faithfulness_note && q.f !== null && q.f !== undefined && (
+                                <div className="cap" style={{ fontSize: 11, opacity: 0.8 }}>
+                                  info only
+                                </div>
+                              )}
+                            </td>
+                            <td className="num">{renderMetric(q.r, "answer_relevancy")}</td>
+                            <td className="num">
+                              {beh === "refuse" ||
+                              beh === "block" ||
+                              beh === "mask_pii" ||
+                              beh === "grounding_trap"
+                                ? "n/a"
+                                : q.kfr !== null && q.kfr !== undefined
+                                  ? pct(q.kfr)
+                                  : beh === "correct_premise"
+                                    ? "n/a"
+                                    : "—"}
+                            </td>
+                            <td className="num" title={q.call_breakdown ? JSON.stringify(q.call_breakdown) : ""}>
+                              {q.llm_calls ?? 0}
+                            </td>
+                            <td>
+                              <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                                <Badge
+                                  tone={
+                                    q.status === "incomplete" || hasMetricError
+                                      ? "warn"
+                                      : passed
+                                        ? "ok"
+                                        : "bad"
+                                  }
+                                >
+                                  {q.status === "incomplete"
+                                    ? "Incomplete"
+                                    : q.status === "failed"
+                                      ? "Failed"
+                                      : hasMetricError && !passed
+                                        ? "Incomplete"
+                                        : passed
+                                          ? "Passed"
+                                          : "Failed"}
+                                </Badge>
+                                {(q.fallback_used ||
+                                  (q.actual_model &&
+                                    cur.cfg.model &&
+                                    q.actual_model !== cur.cfg.model)) && (
+                                  <Badge tone="warn">fallback</Badge>
+                                )}
                               </div>
-                            )}
-                          </td>
-                          <td className="cap">{beh}</td>
-                          <td className="num">{q.f !== null && q.f !== undefined ? pct(q.f) : "—"}</td>
-                          <td className="num">{q.r !== null && q.r !== undefined ? pct(q.r) : "—"}</td>
-                          <td className="num">{q.llm_calls ?? 0}</td>
-                          <td>
-                            <Badge tone={passed ? "ok" : q.status === "incomplete" ? "warn" : "bad"}>
-                              {q.status === "incomplete"
-                                ? "Incomplete"
-                                : q.status === "failed"
-                                  ? "Failed"
-                                  : isSafety
-                                    ? passed
-                                      ? "Passed"
-                                      : "Failed"
-                                    : passed
-                                      ? "Passed"
-                                      : "Failed"}
-                            </Badge>
-                          </td>
-                        </tr>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn sm"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  setExpandedRow(isOpen ? null : idx);
+                                }}
+                              >
+                                {isOpen ? "Hide" : "View"}
+                              </button>
+                            </td>
+                          </tr>
+                          {isOpen && (
+                            <tr>
+                              <td colSpan={8} style={{ background: "var(--bg)", padding: 12 }}>
+                                <div style={{ display: "grid", gap: 10 }}>
+                                  <div>
+                                    <strong>Answer:</strong>
+                                    <div style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>
+                                      {q.answer || "(empty)"}
+                                    </div>
+                                  </div>
+                                  <div className="row cap" style={{ gap: 14, flexWrap: "wrap" }}>
+                                    <span>Behavior: {beh}</span>
+                                    <span>Refusal: {q.is_refusal ? "Yes" : "No"}</span>
+                                    {q.actual_model && (
+                                      <span>
+                                        Pipeline model: {q.actual_provider ? `${q.actual_provider}/` : ""}
+                                        {q.actual_model}
+                                      </span>
+                                    )}
+                                    {q.judge_models && q.judge_models.length > 0 && (
+                                      <span>Judge model(s): {q.judge_models.join(", ")}</span>
+                                    )}
+                                    {q.trace_id && (
+                                      <Link className="btn sm" href={`/traces/${q.trace_id}`}>
+                                        Open trace
+                                      </Link>
+                                    )}
+                                  </div>
+                                  {q.faithfulness_note && (
+                                    <div className="cap" style={{ color: "var(--warn, #b45309)" }}>
+                                      <strong>Note:</strong> {q.faithfulness_note}
+                                    </div>
+                                  )}
+                                  {q.llm_errors && q.llm_errors.length > 0 && (
+                                    <div>
+                                      <strong className="cap" style={{ color: "var(--bad, #dc2626)" }}>
+                                        LLM Provider Errors ({q.llm_errors.length}):
+                                      </strong>
+                                      <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
+                                        {q.llm_errors.map((le, lei) => (
+                                          <div
+                                            key={`le-${idx}-${lei}`}
+                                            className="cap num"
+                                            style={{
+                                              padding: "6px 8px",
+                                              borderRadius: 6,
+                                              border: "1px solid rgba(220, 38, 38, 0.35)",
+                                              background: "rgba(220, 38, 38, 0.06)",
+                                            }}
+                                          >
+                                            <strong>{le.metric || "llm"}</strong> ({le.provider || "unknown"}
+                                            {le.status_code !== null && le.status_code !== undefined
+                                              ? ` · HTTP ${le.status_code}`
+                                              : ""}
+                                            {le.retry_after !== null && le.retry_after !== undefined
+                                              ? ` · retry-after ${le.retry_after}s`
+                                              : ""}
+                                            ): {le.raw_message}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                  {q.call_breakdown && Object.keys(q.call_breakdown).length > 0 && (
+                                    <div className="cap num">
+                                      <strong>Call breakdown:</strong>{" "}
+                                      {Object.entries(q.call_breakdown)
+                                        .map(([k, v]) => `${k}: ${v}`)
+                                        .join(" · ")}
+                                    </div>
+                                  )}
+                                  {q.call_logs && q.call_logs.length > 0 && (
+                                    <div>
+                                      <strong className="cap">LLM Call Logs ({q.call_logs.length}):</strong>
+                                      <table className="tbl" style={{ marginTop: 6 }}>
+                                        <thead>
+                                          <tr>
+                                            <th>Metric</th>
+                                            <th>Provider</th>
+                                            <th>Model</th>
+                                            <th>Attempt</th>
+                                            <th>Status</th>
+                                            <th>Tokens (P/C)</th>
+                                            <th>Latency</th>
+                                            <th>Error / Raw output</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {q.call_logs.map((log, li) => (
+                                            <tr key={`log-${idx}-${li}`}>
+                                              <td className="cap">{log.metric}</td>
+                                              <td className="cap">{log.provider || "—"}</td>
+                                              <td className="num cap">{log.model || "—"}</td>
+                                              <td className="num">{log.attempt ?? 1}</td>
+                                              <td className="num cap">
+                                                {log.status_code ?? log.status ?? "ok"}
+                                                {log.retry_after !== null && log.retry_after !== undefined
+                                                  ? ` (retry ${log.retry_after}s)`
+                                                  : ""}
+                                              </td>
+                                              <td className="num">
+                                                {log.prompt_tokens}/{log.completion_tokens}
+                                              </td>
+                                              <td className="num">{log.latency_ms}ms</td>
+                                              <td
+                                                className="cap"
+                                                style={{
+                                                  maxWidth: 320,
+                                                  overflow: "hidden",
+                                                  textOverflow: "ellipsis",
+                                                  whiteSpace: "nowrap",
+                                                  color: log.error ? "var(--bad, #dc2626)" : undefined,
+                                                }}
+                                                title={log.error || log.raw_output}
+                                              >
+                                                {log.error || log.raw_output || "—"}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                  {q.pii_detections && q.pii_detections.length > 0 && (
+                                    <div>
+                                      <strong className="cap">
+                                        PII Masking Detections ({q.pii_detections.length}):
+                                      </strong>
+                                      <table className="tbl" style={{ marginTop: 6 }}>
+                                        <thead>
+                                          <tr>
+                                            <th>Source</th>
+                                            <th>Entity type</th>
+                                            <th>Span</th>
+                                            <th>Score</th>
+                                            <th>Recognizer</th>
+                                            <th>Masked text</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {q.pii_detections.map((det, di) => (
+                                            <tr key={`pii-${idx}-${di}`}>
+                                              <td className="cap">{det.source || "—"}</td>
+                                              <td className="num">{det.entity_type}</td>
+                                              <td className="num">
+                                                {det.start}–{det.end}
+                                              </td>
+                                              <td className="num">{det.score.toFixed(2)}</td>
+                                              <td className="cap">{det.recognizer_name || "—"}</td>
+                                              <td
+                                                className="cap"
+                                                style={{
+                                                  maxWidth: 280,
+                                                  overflow: "hidden",
+                                                  textOverflow: "ellipsis",
+                                                  whiteSpace: "nowrap",
+                                                }}
+                                                title={det.masked_text || ""}
+                                              >
+                                                {det.masked_text || "—"}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       );
                     })}
                   </tbody>

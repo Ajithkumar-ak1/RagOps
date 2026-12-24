@@ -9,6 +9,7 @@ from app.repositories.trace_repo import TraceRepository
 from app.schemas.common import PaginatedResponse
 from app.schemas.trace import (
     CitationSchema,
+    PIIDetectionSchema,
     TraceChunkSchema,
     TraceDetailResponse,
     TraceStageSchema,
@@ -118,6 +119,9 @@ async def get_trace(
         fallback_used=bool(doc.get("fallback_used", False)),
         fallback_reason=doc.get("fallback_reason"),
         pii_entity_counts=dict(doc.get("pii_entity_counts", {})),
+        pii_detections=[
+            PIIDetectionSchema(**d) for d in doc.get("pii_detections", []) if isinstance(d, dict)
+        ],
         redacted_prompt=doc.get("redacted_prompt", ""),
         config_snapshot=doc.get("config_snapshot"),
         stages=[TraceStageSchema(**s) for s in doc.get("stages", [])],

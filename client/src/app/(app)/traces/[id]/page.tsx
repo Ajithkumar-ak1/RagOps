@@ -38,5 +38,29 @@ export default function Page() {
     <Card style={{ marginBottom: 14 }}><div className="cap" style={{ marginBottom: 4 }}>Config snapshot</div><div className="num" style={{ fontSize: 13.5 }}>Pipeline v{snapVer} · Chunk {String(snapChunk)} · Top-K {String(snapK)} · Model {String(snapModel)} · Mode {t.mode}</div></Card>
     <Card><h2 className="h2" style={{ marginBottom: 16 }}>Stage timeline</h2><div style={{ display: "grid", gap: 10 }}>{t.stages.map(([n, st, d]) => <div key={n} style={{ display: "grid", gridTemplateColumns: "minmax(120px,200px) 1fr 64px", gap: 14, alignItems: "center" }}><span style={{ fontSize: 14 }}>{n}</span><div className="bar"><i style={{ left: `${(st / Math.max(t.ms, 1)) * 100}%`, width: `${Math.max((d / Math.max(t.ms, 1)) * 100, 1.5)}%` }} /></div><span className="num cap" style={{ textAlign: "right" }}>{d}ms</span></div>)}</div></Card>
     <div className="grid eq" style={{ marginTop: 14 }}><Card><h2 className="h2" style={{ marginBottom: 12 }}>Retrieved chunks ({t.mode})</h2>{t.chunks.length ? t.chunks.map((c) => <div key={c.id} id={`chunk-${c.id}`} style={{ padding: "12px 0", borderBottom: "1px solid var(--line)" }}><div className="cap num">{c.id} · {c.src} · dense #{c.dense} · bm25 #{c.bm25} · fused {c.fused}</div><p style={{ marginTop: 4 }}>{c.text}</p></div>) : <Empty>No retrieval: the request was blocked.</Empty>}</Card>
-      <Card><h2 className="h2" style={{ marginBottom: 12 }}>Prompt and answer</h2>{t.error && <p className="bad cap" style={{ marginBottom: 8 }}>Error: {t.error}</p>}<pre className="code">{t.redactedPrompt ? `${t.redactedPrompt}\n\n[ANSWER]\n${t.a}` : `User: ${t.q}\n\n${t.a}`}</pre></Card></div></>);
+      <Card><h2 className="h2" style={{ marginBottom: 12 }}>Prompt and answer</h2>{t.error && <p className="bad cap" style={{ marginBottom: 8 }}>Error: {t.error}</p>}<pre className="code">{t.redactedPrompt ? `${t.redactedPrompt}\n\n[ANSWER]\n${t.a}` : `User: ${t.q}\n\n${t.a}`}</pre></Card></div>
+    {t.piiDetections && t.piiDetections.length > 0 && (
+      <Card style={{ marginTop: 14 }}>
+        <h2 className="h2" style={{ marginBottom: 10 }}>PII Masking Detections ({t.piiDetections.length})</h2>
+        <div className="scroll">
+          <table className="tbl">
+            <thead>
+              <tr><th>Source</th><th>Entity type</th><th>Span</th><th>Score</th><th>Recognizer</th><th>Masked text</th></tr>
+            </thead>
+            <tbody>
+              {t.piiDetections.map((d, i) => (
+                <tr key={i}>
+                  <td className="cap">{d.source || "—"}</td>
+                  <td className="num">{d.entity_type}</td>
+                  <td className="num">{d.start}–{d.end}</td>
+                  <td className="num">{d.score.toFixed(2)}</td>
+                  <td className="cap">{d.recognizer_name || "—"}</td>
+                  <td className="cap">{d.masked_text || "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+    )}</>);
 }

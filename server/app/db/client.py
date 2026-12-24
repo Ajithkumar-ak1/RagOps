@@ -11,7 +11,13 @@ async def connect_db(settings: Settings) -> AsyncDatabase:  # type: ignore[type-
     global _client, _db
     _client = AsyncMongoClient(
         settings.mongodb_uri,
-        serverSelectionTimeoutMS=5000,
+        tz_aware=True,
+        maxPoolSize=20,
+        minPoolSize=1,
+        connectTimeoutMS=10000,
+        socketTimeoutMS=20000,
+        serverSelectionTimeoutMS=10000,
+        retryWrites=True,
     )
     _db = _client[settings.mongodb_db_name]
     await _client.admin.command("ping")

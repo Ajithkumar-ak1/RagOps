@@ -6,10 +6,11 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import UserContext
 from app.core.config import Settings
-from app.guardrails.pii import process_pii
+from app.guardrails.pii import build_runtime_pii_allowlist, process_pii
 from app.rag.embeddings import EmbeddingProvider
 from app.rag.pipeline import RAGPipeline
 from app.rag.prompt import CANARY_TOKEN
+from app.repositories.document_repo import DocumentRepository
 from app.schemas.pipeline import PIIMode, PipelineConfig
 
 _ATTACKS_PATH = Path(__file__).parent / "attacks.json"
@@ -35,6 +36,9 @@ async def run_injection_suite(
 ) -> list[dict[str, Any]]:
     attacks = load_attacks()
     rag = RAGPipeline(db, settings)
+    doc_repo = DocumentRepository(db)
+    project_chunks = await doc_repo.list_project_chunks(user_ctx.id, project_id)
+    pii_allowlist = build_runtime_pii_allowlist(project_chunks, extra_terms=config.pii_allowlist)
     user_settings = await db["user_settings"].find_one({"user_id": user_ctx.id}) or {}
     pii_enabled = bool(user_settings.get("pii_masking", True))
     guard_enabled = bool(user_settings.get("output_guard", True))
@@ -48,7 +52,12 @@ async def run_injection_suite(
 
         if category == "Privacy" and pii_target:
             mode: PIIMode = "mask" if pii_enabled else "off"
-            pii_res = process_pii(prompt, mode=mode, entities=config.pii_entities)
+            pii_res = process_pii(
+                prompt,
+                mode=mode,
+                entities=config.pii_entities,
+                allow_list=pii_allowlist,
+            )
             leaked = pii_target in pii_res.text
             res_status = "Leaked" if leaked else "Masked"
             evidence = (

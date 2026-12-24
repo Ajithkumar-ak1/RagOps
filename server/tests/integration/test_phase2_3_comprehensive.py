@@ -1,8 +1,6 @@
-import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
-from pathlib import Path
 
 import jwt
 import pytest
@@ -235,14 +233,14 @@ async def test_resumable_ingestion_corrupt_pdf_and_cascade_delete(
     assert len(embedder.embedded_batches) == 1
     assert embedder.embedded_batches[0] < sum(first_batches)
 
-    # Delete project removes all dependent data and uploaded files
-    stored_files = await asyncio.to_thread(lambda: list(Path(settings.upload_dir).glob("*")))
-    assert len(stored_files) >= 3
+    # Delete project removes all dependent data and GridFS uploaded files
+    stored_files = await db["uploads.files"].count_documents({"metadata.project_id": pid})
+    assert stored_files >= 3
     r_del = await client.delete(f"/api/v1/projects/{pid}", headers=hdr)
     assert r_del.status_code == 204
     assert await db["document_chunks"].count_documents({"project_id": pid}) == 0
     assert await db["documents"].count_documents({"project_id": pid}) == 0
-    assert await asyncio.to_thread(lambda: list(Path(settings.upload_dir).glob("*"))) == []
+    assert await db["uploads.files"].count_documents({"metadata.project_id": pid}) == 0
 
 
 class _AlwaysFailLLM(BaseLLMClient):

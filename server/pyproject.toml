@@ -88,7 +88,6 @@ module = [
     "presidio_anonymizer.*",
     "spacy.*",
     "ragas.*",
-    "langchain_groq.*",
     "langchain_text_splitters.*",
     "argon2.*",
     "groq.*",

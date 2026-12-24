@@ -51,6 +51,9 @@ class ExperimentResponse(BaseModel):
     avg_latency_ms: int = 0
     avg_tokens: int = 0
     status: ExperimentStatus
+    progress_done: int = 0
+    progress_total: int = 0
+    current_step: str | None = None
     error: str | None = None
     created_at: datetime
 

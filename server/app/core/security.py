@@ -89,6 +89,27 @@ def decrypt_secret(ciphertext: str, fernet_key: str) -> str:
         raise ValueError("Failed to decrypt stored secret") from exc
 
 
+def decrypt_user_provider_keys(
+    user_settings: dict[str, Any] | None, fernet_key: str
+) -> tuple[str | None, str | None]:
+    """Decrypt optional Groq and Gemini API keys from a user settings document."""
+    if not user_settings:
+        return None, None
+    groq_key: str | None = None
+    gemini_key: str | None = None
+    if user_settings.get("groq_api_key_enc"):
+        try:
+            groq_key = decrypt_secret(user_settings["groq_api_key_enc"], fernet_key)
+        except ValueError:
+            groq_key = None
+    if user_settings.get("gemini_api_key_enc"):
+        try:
+            gemini_key = decrypt_secret(user_settings["gemini_api_key_enc"], fernet_key)
+        except ValueError:
+            gemini_key = None
+    return groq_key, gemini_key
+
+
 def mask_secret_last4(plaintext: str) -> str:
     if len(plaintext) <= 4:
         return "****"

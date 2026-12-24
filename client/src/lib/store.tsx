@@ -1,6 +1,6 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { apiFetch, getAccessToken, pollJob, refreshSession, setAccessToken } from "./api-client";
+import { API_URL, apiFetch, getAccessToken, pollJob, refreshSession, setAccessToken, subscribeWaking, waitForServerReady } from "./api-client";
 import { AppErrorModel, toAppError } from "./errors";
 
 export type Mode = "dense" | "bm25" | "hybrid";
@@ -31,6 +31,15 @@ export type Dataset = {
   testCases: TestCase[];
   t: number;
 };
+export type PIIDetection = {
+  source?: string;
+  entity_type: string;
+  start: number;
+  end: number;
+  score: number;
+  recognizer_name: string;
+  masked_text?: string;
+};
 export type Trace = {
   id: string;
   pid: string;
@@ -40,6 +49,7 @@ export type Trace = {
   q: string;
   a: string;
   citations?: Citation[];
+  piiDetections?: PIIDetection[];
   redactedPrompt?: string;
   error?: string | null;
   ms: number;
@@ -64,13 +74,54 @@ export type Exp = {
   lat: number;
   tok: number;
   status: "queued" | "running" | "done" | "failed";
+  progressDone?: number;
+  progressTotal?: number;
+  currentStep?: string | null;
   error?: string | null;
   t: number;
 };
+export type LLMCallLog = {
+  metric: string;
+  provider?: string;
+  model: string;
+  attempt?: number;
+  status?: string;
+  status_code?: number | null;
+  retry_after?: number | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens?: number;
+  latency_ms: number;
+  raw_output: string;
+  error?: string | null;
+};
+export type LLMErrorDetail = {
+  metric: string;
+  provider: string;
+  status_code?: number | null;
+  retry_after?: number | null;
+  raw_message: string;
+};
 export type EvalRow = {
   q: string;
+  answer?: string;
+  contexts?: string[];
+  trace_id?: string | null;
+  retrieved_chunk_ids?: string[];
+  expected_chunk_ids?: string[];
+  actual_provider?: string;
+  actual_model?: string;
+  fallback_used?: boolean;
+  judge_models?: string[];
+  pii_detections?: PIIDetection[];
   f: number | null;
+  faithfulness_note?: string | null;
   r: number | null;
+  kfr?: number | null;
+  key_facts_passed?: boolean | null;
+  is_refusal?: boolean;
+  retrieval_failure?: boolean;
+  passed?: boolean | null;
   p: number | null;
   c?: number | null;
   expected_behavior?: string;
@@ -79,16 +130,28 @@ export type EvalRow = {
   behavior_passed?: boolean | null;
   behavior_reason?: string | null;
   llm_calls?: number;
+  call_logs?: LLMCallLog[];
+  call_breakdown?: Record<string, number>;
+  metric_errors?: Record<string, string>;
+  llm_errors?: LLMErrorDetail[];
   error?: string | null;
 };
 export type EvalMetrics = {
-  faithfulness: number;
-  answer_relevancy: number;
+  faithfulness: number | null;
+  answer_relevancy: number | null;
+  key_fact_recall?: number | null;
   context_precision?: number | null;
   context_recall?: number | null;
   answer_quality?: number | null;
   safety_behavior?: number | null;
+  refusal_rate?: number | null;
+  retrieval_failure_count?: number;
+  incomplete_count?: number;
   total_llm_calls?: number;
+  call_breakdown?: Record<string, number>;
+  fallback_row_count?: number;
+  actual_models?: string[];
+  actual_judge_models?: string[];
 };
 export type EvaluationEstimate = {
   questions: number;
@@ -119,11 +182,13 @@ export type Ev = {
   selectedMetrics?: string[];
   selectedCategories?: string[];
   sampleSize?: number | null;
+  includeRuleFaithfulness?: boolean;
   metrics?: EvalMetrics;
   rows: EvalRow[];
   baseline: boolean;
   delta?: number | null;
   comparison?: "passed" | "regressed" | "no_baseline";
+  baselineComparisonWarning?: string | null;
 };
 export type Report = {
   id: string;
@@ -212,6 +277,7 @@ type ApiTraceSummary = {
 type ApiTraceDetail = ApiTraceSummary & {
   answer: string;
   citations?: Citation[];
+  pii_detections?: PIIDetection[];
   redacted_prompt?: string;
   config_snapshot?: Record<string, unknown> | null;
   error?: string | null;
@@ -239,6 +305,9 @@ type ApiExp = {
   avg_latency_ms: number;
   avg_tokens: number;
   status: "queued" | "running" | "done" | "failed";
+  progress_done?: number;
+  progress_total?: number;
+  current_step?: string | null;
   error?: string | null;
   created_at: string;
 };
@@ -257,14 +326,32 @@ type ApiEval = {
   selected_metrics?: string[];
   selected_categories?: string[];
   sample_size?: number | null;
+  include_rule_faithfulness?: boolean;
   metrics?: EvalMetrics;
   is_baseline: boolean;
   delta_faithfulness: number | null;
   comparison_status: "passed" | "regressed" | "no_baseline";
+  baseline_comparison_warning?: string | null;
   rows: {
     question: string;
+    answer?: string;
+    contexts?: string[];
+    trace_id?: string | null;
+    retrieved_chunk_ids?: string[];
+    expected_chunk_ids?: string[];
+    actual_provider?: string;
+    actual_model?: string;
+    fallback_used?: boolean;
+    judge_models?: string[];
+    pii_detections?: PIIDetection[];
     faithfulness: number | null;
+    faithfulness_note?: string | null;
     answer_relevancy: number | null;
+    key_fact_recall?: number | null;
+    key_facts_passed?: boolean | null;
+    is_refusal?: boolean;
+    retrieval_failure?: boolean;
+    passed?: boolean | null;
     context_precision: number | null;
     context_recall?: number | null;
     expected_behavior?: string;
@@ -273,6 +360,10 @@ type ApiEval = {
     behavior_passed?: boolean | null;
     behavior_reason?: string | null;
     llm_calls?: number;
+    call_logs?: LLMCallLog[];
+    call_breakdown?: Record<string, number>;
+    metric_errors?: Record<string, string>;
+    llm_errors?: LLMErrorDetail[];
     error?: string | null;
   }[];
   created_at: string;
@@ -327,6 +418,7 @@ function mapTrace(t: ApiTraceSummary | ApiTraceDetail): Trace {
     q: t.question,
     a: detail.answer || "",
     citations: detail.citations || [],
+    piiDetections: detail.pii_detections || [],
     redactedPrompt: detail.redacted_prompt,
     error: detail.error,
     ms: t.latency_ms,
@@ -361,6 +453,9 @@ function mapExp(e: ApiExp): Exp {
     lat: e.avg_latency_ms,
     tok: e.avg_tokens,
     status: e.status,
+    progressDone: e.progress_done ?? 0,
+    progressTotal: e.progress_total ?? 0,
+    currentStep: e.current_step ?? null,
     error: e.error ?? null,
     t: new Date(e.created_at).getTime(),
   };
@@ -369,8 +464,24 @@ function mapExp(e: ApiExp): Exp {
 function mapEval(ev: ApiEval): Ev {
   const rows = (ev.rows || []).map((r) => ({
     q: r.question,
+    answer: r.answer || "",
+    contexts: r.contexts || [],
+    trace_id: r.trace_id ?? null,
+    retrieved_chunk_ids: r.retrieved_chunk_ids || [],
+    expected_chunk_ids: r.expected_chunk_ids || [],
+    actual_provider: r.actual_provider || "",
+    actual_model: r.actual_model || "",
+    fallback_used: Boolean(r.fallback_used),
+    judge_models: r.judge_models || [],
+    pii_detections: r.pii_detections || [],
     f: r.faithfulness ?? null,
+    faithfulness_note: r.faithfulness_note ?? null,
     r: r.answer_relevancy ?? null,
+    kfr: r.key_fact_recall ?? null,
+    key_facts_passed: r.key_facts_passed ?? null,
+    is_refusal: Boolean(r.is_refusal),
+    retrieval_failure: Boolean(r.retrieval_failure),
+    passed: r.passed ?? null,
     p: r.context_precision ?? null,
     c: r.context_recall ?? null,
     expected_behavior: r.expected_behavior,
@@ -379,6 +490,10 @@ function mapEval(ev: ApiEval): Ev {
     behavior_passed: r.behavior_passed ?? null,
     behavior_reason: r.behavior_reason ?? null,
     llm_calls: r.llm_calls,
+    call_logs: r.call_logs || [],
+    call_breakdown: r.call_breakdown || {},
+    metric_errors: r.metric_errors || {},
+    llm_errors: r.llm_errors || [],
     error: r.error ?? null,
   }));
   return {
@@ -397,10 +512,12 @@ function mapEval(ev: ApiEval): Ev {
     selectedMetrics: ev.selected_metrics,
     selectedCategories: ev.selected_categories,
     sampleSize: ev.sample_size ?? null,
+    includeRuleFaithfulness: Boolean(ev.include_rule_faithfulness),
     metrics: ev.metrics,
     baseline: ev.is_baseline,
     delta: ev.delta_faithfulness,
     comparison: ev.comparison_status,
+    baselineComparisonWarning: ev.baseline_comparison_warning ?? null,
     rows,
   };
 }
@@ -437,6 +554,7 @@ function mapReport(r: ApiReport): Report {
 function useStore() {
   const [s, setS] = useState<S>(emptyState);
   const [ready, setReady] = useState(false);
+  const [waking, setWaking] = useState(false);
   const [lastError, setLastError] = useState<AppErrorModel | null>(null);
   const [activeProjectId, setActiveProjectIdState] = useState<string>(() => {
     if (typeof window === "undefined") return "";
@@ -521,6 +639,10 @@ function useStore() {
   }, []);
 
   useEffect(() => {
+    return subscribeWaking(setWaking);
+  }, []);
+
+  useEffect(() => {
     let active = true;
     (async () => {
       const ok = await refreshSession();
@@ -549,6 +671,7 @@ function useStore() {
   return {
     s,
     ready,
+    waking,
     lastError,
     clearError,
     reportError,
@@ -557,10 +680,25 @@ function useStore() {
     activeProjectId: resolvedActiveProjectId,
     setActiveProjectId,
     login: async (email: string, password: string) => {
-      const res = await apiFetch<{ access_token: string }>("/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ email, password }),
-      });
+      let res: { access_token: string };
+      try {
+        res = await apiFetch<{ access_token: string }>("/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ email, password }),
+        });
+      } catch (err) {
+        const isColdStart =
+          err instanceof TypeError ||
+          (err instanceof Error && "status" in err && [502, 503, 504].includes(Number((err as { status: number }).status)));
+        if (isColdStart && (await waitForServerReady())) {
+          res = await apiFetch<{ access_token: string }>("/auth/login", {
+            method: "POST",
+            body: JSON.stringify({ email, password }),
+          });
+        } else {
+          throw err;
+        }
+      }
       setAccessToken(res.access_token);
       await loadAll();
     },
@@ -732,7 +870,6 @@ function useStore() {
       pipelineVersion: number | undefined,
       onToken: (delta: string) => void,
     ): Promise<Trace> => {
-      const apiBase = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
       const body: Record<string, unknown> = { question: q };
       if (pipelineVersion !== undefined) {
         body.pipeline_version = pipelineVersion;
@@ -741,7 +878,7 @@ function useStore() {
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         const tok = getAccessToken();
         if (tok) headers["Authorization"] = `Bearer ${tok}`;
-        return fetch(`${apiBase}/projects/${pid}/query/stream`, {
+        return fetch(`${API_URL}/projects/${pid}/query/stream`, {
           method: "POST",
           headers,
           credentials: "include",
@@ -827,15 +964,21 @@ function useStore() {
       });
       const mapped = res.experiments.map(mapExp);
       setS((d) => ({ ...d, exps: [...mapped, ...d.exps] }));
-      pollJob(res.job_id).then(async () => {
-        const expRes = await apiFetch<ApiPaginated<ApiExp>>("/experiments?limit=50");
-        setS((d) => ({ ...d, exps: expRes.items.map(mapExp) }));
-      }).catch((err) => {
-        reportError(err);
+      const syncExps = () =>
         apiFetch<ApiPaginated<ApiExp>>("/experiments?limit=50")
           .then((expRes) => setS((d) => ({ ...d, exps: expRes.items.map(mapExp) })))
           .catch(() => {});
-      });
+      const timer = setInterval(syncExps, 1500);
+      pollJob(res.job_id)
+        .then(async () => {
+          clearInterval(timer);
+          await syncExps();
+        })
+        .catch((err) => {
+          clearInterval(timer);
+          reportError(err);
+          syncExps();
+        });
       return mapped[0]?.id || "";
     },
     runSweep: async (pid: string, chunkSizes: number[], modes: Mode[], topKs: number[], datasetId?: string | null) => {
@@ -852,9 +995,17 @@ function useStore() {
       });
       const mapped = res.experiments.map(mapExp);
       setS((d) => ({ ...d, exps: [...mapped, ...d.exps] }));
-      await pollJob(res.job_id);
-      const expRes = await apiFetch<ApiPaginated<ApiExp>>("/experiments?limit=50");
-      setS((d) => ({ ...d, exps: expRes.items.map(mapExp) }));
+      const syncExps = () =>
+        apiFetch<ApiPaginated<ApiExp>>("/experiments?limit=50")
+          .then((expRes) => setS((d) => ({ ...d, exps: expRes.items.map(mapExp) })))
+          .catch(() => {});
+      const timer = setInterval(syncExps, 1500);
+      try {
+        await pollJob(res.job_id);
+      } finally {
+        clearInterval(timer);
+        await syncExps();
+      }
     },
     delExp: async (id: string) => {
       await apiFetch<void>(`/experiments/${id}`, { method: "DELETE" });
@@ -917,6 +1068,7 @@ function useStore() {
         categories?: string[];
         metrics?: string[];
         pipelineVersion?: number;
+        includeRuleFaithfulness?: boolean;
       },
     ): Promise<EvaluationEstimate> => {
       const body: Record<string, unknown> = { project_id: pid };
@@ -925,6 +1077,9 @@ function useStore() {
       if (opts?.categories?.length) body.categories = opts.categories;
       if (opts?.metrics?.length) body.metrics = opts.metrics;
       if (opts?.pipelineVersion) body.pipeline_version = opts.pipelineVersion;
+      if (opts?.includeRuleFaithfulness !== undefined) {
+        body.include_rule_faithfulness = opts.includeRuleFaithfulness;
+      }
       return apiFetch<EvaluationEstimate>("/evaluations/estimate", {
         method: "POST",
         body: JSON.stringify(body),
@@ -939,6 +1094,7 @@ function useStore() {
         sampleSize?: number | null;
         categories?: string[];
         metrics?: string[];
+        includeRuleFaithfulness?: boolean;
       },
     ) => {
       const body: Record<string, unknown> = { project_id: pid };
@@ -948,6 +1104,9 @@ function useStore() {
       if (opts?.sampleSize) body.sample_size = opts.sampleSize;
       if (opts?.categories?.length) body.categories = opts.categories;
       if (opts?.metrics?.length) body.metrics = opts.metrics;
+      if (opts?.includeRuleFaithfulness !== undefined) {
+        body.include_rule_faithfulness = opts.includeRuleFaithfulness;
+      }
       const res = await apiFetch<{ evaluation: ApiEval; job_id: string }>("/evaluations/run", {
         method: "POST",
         body: JSON.stringify(body),
@@ -983,6 +1142,33 @@ function useStore() {
     resumeEval: async (id: string) => {
       const res = await apiFetch<{ evaluation: ApiEval; job_id: string }>(
         `/evaluations/${id}/resume`,
+        { method: "POST" },
+      );
+      const mapped = mapEval(res.evaluation);
+      setS((d) => ({
+        ...d,
+        evals: d.evals.map((x) => (x.id === id ? mapped : x)),
+      }));
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        try {
+          const live = await apiFetch<ApiEval>(`/evaluations/${id}`);
+          const liveMapped = mapEval(live);
+          setS((d) => ({
+            ...d,
+            evals: d.evals.map((x) => (x.id === id ? liveMapped : x)),
+          }));
+          if (live.status !== "running") break;
+        } catch {
+          break;
+        }
+      }
+      const evalRes = await apiFetch<ApiPaginated<ApiEval>>("/evaluations?limit=50");
+      setS((d) => ({ ...d, evals: evalRes.items.map(mapEval) }));
+    },
+    retryIncompleteEval: async (id: string) => {
+      const res = await apiFetch<{ evaluation: ApiEval; job_id: string }>(
+        `/evaluations/${id}/retry-incomplete`,
         { method: "POST" },
       );
       const mapped = mapEval(res.evaluation);

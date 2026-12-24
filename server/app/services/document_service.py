@@ -11,8 +11,9 @@ from fastapi import UploadFile
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError, NotFoundError, PayloadTooLargeError
 from app.core.logging import get_logger
+from app.db import gridfs as gridfs_storage
 from app.rag.bm25_index import bm25_manager
-from app.rag.chunking import chunk_pages, compute_chunking_hash, extract_text_from_file
+from app.rag.chunking import chunk_pages, compute_chunking_hash, extract_text_from_bytes
 from app.rag.embeddings import EmbeddingProvider
 from app.repositories.document_repo import DocumentRepository
 from app.repositories.job_repo import JobRepository
@@ -148,9 +149,6 @@ class DocumentService:
                 code="doc_limit_exceeded",
             )
 
-        upload_dir = Path(self.settings.upload_dir)
-        await asyncio.to_thread(upload_dir.mkdir, parents=True, exist_ok=True)
-
         created_docs: list[dict[str, Any]] = []
         for upload in files:
             raw = await upload.read(self.settings.max_upload_bytes + 1)
@@ -159,14 +157,24 @@ class DocumentService:
                 orig_name, raw, self.settings.max_upload_bytes
             )
             stored_name = f"{uuid.uuid4().hex}.{file_type}"
-            dest = upload_dir / stored_name
-            await asyncio.to_thread(dest.write_bytes, raw)
+            gridfs_id = await gridfs_storage.upload_bytes(
+                self.doc_repo.documents.database,
+                filename=safe_name,
+                data=raw,
+                metadata={
+                    "owner_id": owner_id,
+                    "project_id": project_id,
+                    "stored_name": stored_name,
+                    "file_type": file_type,
+                },
+            )
 
             doc = await self.doc_repo.create_document(
                 owner_id=owner_id,
                 project_id=project_id,
                 filename=safe_name,
                 stored_name=stored_name,
+                gridfs_id=gridfs_id,
                 file_type=file_type,
                 size=len(raw),
             )
@@ -199,8 +207,13 @@ class DocumentService:
         deleted = await self.doc_repo.delete_document(owner_id, document_id)
         if deleted is None:
             raise NotFoundError("Document not found")
-        file_path = Path(self.settings.upload_dir) / deleted["stored_name"]
-        await asyncio.to_thread(file_path.unlink, True)
+        if deleted.get("gridfs_id"):
+            await gridfs_storage.delete_file(
+                self.doc_repo.documents.database, deleted["gridfs_id"]
+            )
+        if deleted.get("stored_name"):
+            file_path = Path(self.settings.upload_dir) / deleted["stored_name"]
+            await asyncio.to_thread(file_path.unlink, True)
         bm25_manager.invalidate(deleted["project_id"])
 
     async def queue_reprocess(self, owner_id: str, document_id: str) -> str:
@@ -279,8 +292,17 @@ class DocumentService:
             return
         await self.doc_repo.update_status(owner_id, document_id, status="processing")
         try:
-            file_path = Path(self.settings.upload_dir) / doc["stored_name"]
-            pages = await asyncio.to_thread(extract_text_from_file, file_path, doc["file_type"])
+            gridfs_id = doc.get("gridfs_id")
+            if gridfs_id:
+                raw_bytes = await gridfs_storage.download_bytes(
+                    self.doc_repo.documents.database, gridfs_id
+                )
+            else:
+                file_path = Path(self.settings.upload_dir) / doc["stored_name"]
+                raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+            pages = await asyncio.to_thread(
+                extract_text_from_bytes, raw_bytes, doc["file_type"]
+            )
             chunks = await asyncio.to_thread(
                 chunk_pages,
                 pages,

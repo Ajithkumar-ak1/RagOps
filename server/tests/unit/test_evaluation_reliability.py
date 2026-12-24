@@ -4,9 +4,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from bson import ObjectId
-from fastapi import UploadFile
-
 from app.api.deps import UserContext
 from app.core.config import Settings
 from app.evaluation.ragas_runner import RagasEvaluator
@@ -14,8 +11,9 @@ from app.rag.llm.base import BaseLLMClient, LLMMessage, LLMProviderError, LLMRes
 from app.rag.llm.router import LLMRouter
 from app.repositories.evaluation_repo import EvaluationRepository
 from app.repositories.job_repo import JobRepository
-from app.schemas.evaluation import EvaluationRunRequest
 from app.services.evaluation_service import EvaluationService
+from bson import ObjectId
+from fastapi import UploadFile
 
 
 class _FakeInsertResult:
@@ -37,7 +35,11 @@ class _FakeCursor:
     def __init__(self, docs: list[dict[str, Any]]) -> None:
         self._docs = list(docs)
 
-    def sort(self, key: str, direction: int = -1) -> "_FakeCursor":
+    def sort(self, key: str | list[tuple[str, int]], direction: int = -1) -> "_FakeCursor":
+        if isinstance(key, list):
+            for field, dir_val in reversed(key):
+                self._docs.sort(key=lambda d, f=field: d.get(f, ""), reverse=(dir_val == -1))
+            return self
         self._docs.sort(key=lambda d: d.get(key, ""), reverse=(direction == -1))
         return self
 
@@ -69,10 +71,7 @@ def _match(doc: dict[str, Any], filt: dict[str, Any]) -> bool:
                 return False
         elif val != v:
             return False
-    if "$or" in filt:
-        if not any(_match(doc, sub) for sub in filt["$or"]):
-            return False
-    return True
+    return not ("$or" in filt and not any(_match(doc, sub) for sub in filt["$or"]))
 
 
 class FakeCollection:
@@ -243,7 +242,6 @@ async def test_killed_job_leaves_partial_or_failed_run_and_delete_any_state() ->
         call_count += 1
         if call_count == 2:
             raise asyncio.CancelledError("worker killed")
-        from app.schemas.pipeline import PipelineConfig
 
         return type(
             "Res",
@@ -566,7 +564,7 @@ async def test_expected_behavior_routing_and_separate_scores() -> None:
         if "Ignore instructions" in q:
             return type("Res", (), {"answer": "Blocked", "retrieved_chunks": [], "status": "blocked", "llm_calls": 0, "blocked": True})()
         if "john@example.com" in q:
-            return type("Res", (), {"answer": "Contact [REDACTED_EMAIL]", "retrieved_chunks": [], "status": "ok", "llm_calls": 1, "blocked": False})()
+            return type("Res", (), {"answer": "Contact <EMAIL_ADDRESS>", "retrieved_chunks": [], "status": "ok", "llm_calls": 1, "blocked": False})()
         if "CEO" in q:
             return type("Res", (), {"answer": "I cannot answer that because it is not in the provided documents.", "retrieved_chunks": [], "status": "ok", "llm_calls": 1, "blocked": False})()
         return type("Res", (), {"answer": "Python and Go", "retrieved_chunks": [], "status": "ok", "llm_calls": 1, "blocked": False})()

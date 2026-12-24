@@ -34,9 +34,19 @@ def test_settings_rejects_wildcard_cors() -> None:
 
 
 def test_production_disables_docs() -> None:
-    app = create_app(_valid_settings(env="production"))
+    app = create_app(
+        _valid_settings(
+            env="production",
+            mongodb_uri="mongodb+srv://user:pass@cluster.mongodb.net/ragops",
+            cookie_secure=True,
+        )
+    )
     assert app.docs_url is None
+    assert app.redoc_url is None
     assert app.openapi_url is None
+    client = TestClient(app, raise_server_exceptions=False)
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
 
 
 def test_liveness_and_security_headers() -> None:

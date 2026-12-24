@@ -29,7 +29,7 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
-    configure_logging(settings.log_level)
+    configure_logging(settings.log_level, env=settings.env)
     try:
         db = await connect_db(settings)
         await ensure_indexes(db, embedding_dimension=settings.embedding_dimension)

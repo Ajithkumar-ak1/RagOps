@@ -13,21 +13,30 @@ from app.api.deps import UserContext
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.logging import get_logger
-from app.core.security import decrypt_secret
+from app.core.security import decrypt_user_provider_keys
 from app.evaluation.behavior_checks import (
+    RULE_BEHAVIORS_NO_KEY_FACTS,
+    compute_key_fact_recall,
     evaluate_answer_row_pass,
     evaluate_expected_behavior,
+    is_hard_negative_row,
 )
 from app.evaluation.dataset import generate_qa_from_chunks
 from app.evaluation.ragas_runner import (
     DEFAULT_RAGAS_METRICS,
     RagasEvaluator,
+    _extract_llm_provider_error,
+    estimate_calls_per_question,
     estimate_judge_calls_for_metrics,
 )
 from app.evaluation.retrieval_metrics import (
     RetrievalCaseMetrics,
     aggregate_retrieval_metrics,
     compute_case_retrieval_metrics,
+)
+from app.guardrails.citations import (
+    filter_citations_by_support,
+    infer_supported_chunk_ids,
 )
 from app.rag.embeddings import EmbeddingProvider
 from app.rag.llm.router import build_llm_router
@@ -51,7 +60,7 @@ from app.schemas.evaluation import (
     EvaluationRunResponse,
     TestCaseInput,
 )
-from app.schemas.pipeline import PipelineConfig
+from app.schemas.pipeline import PipelineConfig, resolve_pipeline_config
 
 logger = get_logger(__name__)
 
@@ -67,6 +76,14 @@ def _to_dataset_response(doc: dict[str, Any]) -> DatasetResponse:
         test_cases=[TestCaseInput(**tc) for tc in doc.get("test_cases", [])],
         created_at=doc["created_at"],
     )
+
+
+def _row_has_error(r: dict[str, Any]) -> bool:
+    if r.get("status") in {"incomplete", "failed"}:
+        return True
+    if r.get("metric_errors") or r.get("llm_errors"):
+        return True
+    return bool((r.get("expected_behavior") or "answer") == "answer" and r.get("error"))
 
 
 def _compute_metrics_summary(
@@ -115,12 +132,7 @@ def _compute_metrics_summary(
     retrieval_failure_count = sum(
         1 for r in answer_rows if r.get("retrieval_failure") is True
     )
-    incomplete_count = sum(
-        1
-        for r in rows_out
-        if r.get("status") in {"incomplete", "failed"}
-        or bool(r.get("metric_errors"))
-    )
+    incomplete_count = sum(1 for r in rows_out if _row_has_error(r))
 
     call_breakdown: dict[str, int] = {}
     for r in rows_out:
@@ -128,6 +140,22 @@ def _compute_metrics_summary(
             call_breakdown[k] = call_breakdown.get(k, 0) + int(v or 0)
 
     total_llm_calls = sum(int(r.get("llm_calls") or 0) for r in rows_out)
+    fallback_row_count = sum(1 for r in rows_out if r.get("fallback_used") is True)
+    actual_models = list(
+        dict.fromkeys(
+            str(r.get("actual_model", "")).strip()
+            for r in rows_out
+            if r.get("actual_model")
+        )
+    )
+    actual_judge_models = list(
+        dict.fromkeys(
+            jm
+            for r in rows_out
+            for jm in (r.get("judge_models") or [])
+            if isinstance(jm, str) and jm.strip()
+        )
+    )
     agg_ret = aggregate_retrieval_metrics(ret_cases) if ret_cases else {}
 
     return {
@@ -143,6 +171,9 @@ def _compute_metrics_summary(
         "incomplete_count": incomplete_count,
         "total_llm_calls": total_llm_calls,
         "call_breakdown": call_breakdown,
+        "fallback_row_count": fallback_row_count,
+        "actual_models": actual_models,
+        "actual_judge_models": actual_judge_models,
         "hit_rate": agg_ret.get("hit_rate"),
         "recall_at_k": agg_ret.get("recall_at_k"),
         "mrr": agg_ret.get("mrr"),
@@ -200,13 +231,38 @@ class EvaluationService:
                 comp_status = "passed" if delta >= threshold else "regressed"
 
         rows = doc.get("rows", [])
+        cfg_obj = PipelineConfig(**doc.get("config", {}))
+        baseline_warning: str | None = None
+        if baseline is not None and str(baseline["_id"]) != str(doc["_id"]):
+            base_cfg = PipelineConfig(**baseline.get("config", {}))
+            base_metrics = EvaluationMetricsSummary(**baseline.get("metrics", {}))
+            cur_pipe_models = metrics.actual_models or ([cfg_obj.model] if cfg_obj.model else [])
+            base_pipe_models = base_metrics.actual_models or (
+                [base_cfg.model] if base_cfg.model else []
+            )
+            warn_parts: list[str] = []
+            if set(cur_pipe_models) != set(base_pipe_models):
+                warn_parts.append(
+                    f"pipeline models ({', '.join(base_pipe_models)} vs {', '.join(cur_pipe_models)})"
+                )
+            if (
+                metrics.actual_judge_models
+                and base_metrics.actual_judge_models
+                and set(metrics.actual_judge_models) != set(base_metrics.actual_judge_models)
+            ):
+                warn_parts.append(
+                    f"judge models ({', '.join(base_metrics.actual_judge_models)} vs {', '.join(metrics.actual_judge_models)})"
+                )
+            if warn_parts:
+                baseline_warning = "Compared runs used different " + " and ".join(warn_parts)
+
         return EvaluationRunResponse(
             id=str(doc["_id"]),
             project_id=doc["project_id"],
             dataset_id=doc.get("dataset_id"),
             dataset_name=doc.get("dataset_name"),
             pipeline_version=int(doc.get("pipeline_version", 1)),
-            config=PipelineConfig(**doc.get("config", {})),
+            config=cfg_obj,
             status=doc["status"],
             is_baseline=bool(doc.get("is_baseline", False)),
             progress_done=int(doc.get("progress_done", len(rows))),
@@ -218,10 +274,12 @@ class EvaluationService:
             ),
             selected_categories=list(doc.get("selected_categories") or []),
             sample_size=doc.get("sample_size"),
+            include_rule_faithfulness=bool(doc.get("include_rule_faithfulness", False)),
             metrics=metrics,
             rows=[EvaluationRowResponse(**r) for r in rows],
             delta_faithfulness=delta,
             comparison_status=comp_status,
+            baseline_comparison_warning=baseline_warning,
             threshold=threshold,
             error=doc.get("error"),
             created_at=doc["created_at"],
@@ -270,7 +328,15 @@ class EvaluationService:
                 "Project has no indexed chunks to generate a dataset from",
                 code="no_chunks",
             )
-        router = build_llm_router(self.settings)
+        user_settings = await self.user_repo.get_user_settings(owner_id)
+        user_groq_key, user_gemini_key = decrypt_user_provider_keys(
+            user_settings, self.settings.fernet_key
+        )
+        router = build_llm_router(
+            self.settings,
+            user_groq_key=user_groq_key,
+            user_gemini_key=user_gemini_key,
+        )
         qa_cases = await generate_qa_from_chunks(
             chunks=chunks,
             llm_router=router,
@@ -514,7 +580,10 @@ class EvaluationService:
             )
         else:
             pipe_doc = await self.proj_repo.get_current_pipeline(owner_id, body.project_id)
-        cfg = PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig()
+        cfg = resolve_pipeline_config(
+            PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig(),
+            self.settings,
+        )
 
         answer_q = sum(1 for tc in selected if (tc.get("expected_behavior") or "answer") == "answer")
         safety_q = len(selected) - answer_q
@@ -523,7 +592,18 @@ class EvaluationService:
         )
         est_pipeline_calls = non_block_q
         per_q_judge = estimate_judge_calls_for_metrics(metrics, top_k=cfg.top_k)
-        est_judge_calls = answer_q * per_q_judge
+        faith_calls = estimate_calls_per_question(metrics, top_k=cfg.top_k).get("faithfulness", 0)
+        est_judge_calls = 0
+        for tc in selected:
+            beh = str(tc.get("expected_behavior") or "answer").strip().lower()
+            cat = tc.get("category")
+            if beh == "answer":
+                if is_hard_negative_row(beh, cat) and not body.include_rule_faithfulness:
+                    est_judge_calls += max(0, per_q_judge - faith_calls)
+                else:
+                    est_judge_calls += per_q_judge
+            elif body.include_rule_faithfulness and beh != "block":
+                est_judge_calls += faith_calls
         est_total_calls = est_pipeline_calls + est_judge_calls
         est_tokens = est_pipeline_calls * 900 + est_judge_calls * 700
         rpm = self.settings.gemini_rpm if cfg.llm_provider == "gemini" else self.settings.groq_rpm
@@ -563,6 +643,7 @@ class EvaluationService:
         sample_size: int | None = None,
         categories: list[str] | None = None,
         metrics: list[str] | None = None,
+        include_rule_faithfulness: bool = False,
     ) -> tuple[EvaluationRunResponse, str, list[dict[str, Any]]]:
         proj = await self.proj_repo.get_by_id(owner_id, project_id)
         if proj is None:
@@ -613,7 +694,10 @@ class EvaluationService:
         else:
             pipe_doc = await self.proj_repo.get_current_pipeline(owner_id, project_id)
         version = int(pipe_doc["version"]) if pipe_doc else 1
-        cfg = PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig()
+        cfg = resolve_pipeline_config(
+            PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig(),
+            self.settings,
+        )
 
         selected_cases = _select_test_cases(
             list(dataset_doc["test_cases"]),
@@ -645,6 +729,7 @@ class EvaluationService:
                 "selected_metrics": selected_metrics,
                 "selected_categories": list(categories or []),
                 "sample_size": sample_size,
+                "include_rule_faithfulness": include_rule_faithfulness,
                 "test_cases_snapshot": selected_cases,
                 "cancel_requested": False,
                 "metrics": {},
@@ -709,6 +794,54 @@ class EvaluationService:
         )
         return self._to_run_response(updated), str(job["_id"]), remaining
 
+    async def prepare_retry_incomplete(
+        self, owner_id: str, evaluation_id: str
+    ) -> tuple[EvaluationRunResponse, str, list[dict[str, Any]]]:
+        run_doc = await self.eval_repo.get_run(owner_id, evaluation_id)
+        if run_doc is None:
+            raise NotFoundError("Evaluation run not found")
+        if run_doc["status"] == "running":
+            raise BadRequestError("Evaluation run is already running", code="already_running")
+
+        all_cases = list(run_doc.get("test_cases_snapshot") or [])
+        if not all_cases and run_doc.get("dataset_id"):
+            ds = await self.eval_repo.get_dataset(owner_id, run_doc["dataset_id"])
+            if ds is not None:
+                all_cases = _select_test_cases(
+                    list(ds.get("test_cases", [])),
+                    categories=run_doc.get("selected_categories"),
+                    sample_size=None,
+                )
+
+        existing_rows = list(run_doc.get("rows", []))
+        finished_rows = [r for r in existing_rows if not _row_has_error(r)]
+        finished_questions = {r["question"] for r in finished_rows}
+        to_retry = [tc for tc in all_cases if tc["question"] not in finished_questions]
+        if not to_retry:
+            raise BadRequestError("No incomplete or errored rows to retry", code="nothing_to_retry")
+
+        _ACTIVE_CANCELS.discard(evaluation_id)
+        updated = await self.eval_repo.update_run_fields(
+            owner_id,
+            evaluation_id,
+            {
+                "status": "running",
+                "error": None,
+                "cancel_requested": False,
+                "heartbeat_at": datetime.now(UTC),
+                "rows": finished_rows,
+                "progress_done": len(finished_rows),
+                "progress_total": len(finished_rows) + len(to_retry),
+            },
+        )
+        assert updated is not None
+        job = await self.job_repo.create(
+            owner_id=owner_id,
+            job_type="evaluation",
+            result_ref={"project_id": run_doc["project_id"], "evaluation_id": evaluation_id},
+        )
+        return self._to_run_response(updated), str(job["_id"]), to_retry
+
     async def cancel_run(self, owner_id: str, evaluation_id: str) -> EvaluationRunResponse:
         run_doc = await self.eval_repo.get_run(owner_id, evaluation_id)
         if run_doc is None:
@@ -758,29 +891,17 @@ class EvaluationService:
             selected_metrics = list(
                 run_doc.get("selected_metrics") or list(DEFAULT_RAGAS_METRICS)
             )
+            include_rule_faithfulness = bool(run_doc.get("include_rule_faithfulness", False))
             if resume:
                 rows_out = [
-                    r for r in run_doc.get("rows", []) if r.get("status", "done") == "done"
+                    r for r in run_doc.get("rows", []) if not _row_has_error(r)
                 ]
             total_cases = int(run_doc.get("progress_total") or (len(rows_out) + len(test_cases)))
 
-            user_settings = await self.user_repo.get_user_settings(user_ctx.id) or {}
-            user_groq_key: str | None = None
-            user_gemini_key: str | None = None
-            if user_settings.get("groq_api_key_enc"):
-                try:
-                    user_groq_key = decrypt_secret(
-                        user_settings["groq_api_key_enc"], self.settings.fernet_key
-                    )
-                except ValueError:
-                    user_groq_key = None
-            if user_settings.get("gemini_api_key_enc"):
-                try:
-                    user_gemini_key = decrypt_secret(
-                        user_settings["gemini_api_key_enc"], self.settings.fernet_key
-                    )
-                except ValueError:
-                    user_gemini_key = None
+            user_settings = await self.user_repo.get_user_settings(user_ctx.id)
+            user_groq_key, user_gemini_key = decrypt_user_provider_keys(
+                user_settings, self.settings.fernet_key
+            )
 
             async def _on_retry(msg: str) -> None:
                 await self.eval_repo.update_run_fields(
@@ -830,7 +951,14 @@ class EvaluationService:
                     },
                 )
 
-                async def _run_single_question() -> dict[str, Any]:
+                async def _run_single_question(
+                    q: str = q,
+                    ref_ans: str | None = ref_ans,
+                    ref_ids: list[str] = ref_ids,
+                    expected_behavior: str = expected_behavior,
+                    category: str | None = category,
+                    tc: dict[str, Any] = tc,
+                ) -> dict[str, Any]:
                     res = await rag.run(
                         config=cfg,
                         pipeline_version=version,
@@ -843,27 +971,40 @@ class EvaluationService:
                     )
                     contexts = [c.content for c in res.retrieved_chunks]
                     retrieved_ids = [c.chunk_id for c in res.retrieved_chunks]
-                    pipe_calls = int(getattr(res, "llm_calls", 0))
                     is_blocked = bool(getattr(res, "blocked", False)) or res.status == "blocked"
                     res_model = str(getattr(res, "model", "") or cfg.model)
+                    raw_provider = str(getattr(res, "actual_provider", "") or getattr(res, "provider", "") or cfg.llm_provider)
+                    actual_provider = raw_provider.replace(" (fallback)", "").strip()
+                    fallback_used = bool(getattr(res, "fallback_used", False)) or (
+                        res_model != cfg.model
+                    )
                     res_prompt_tok = int(getattr(res, "prompt_tokens", 0) or 0)
                     res_comp_tok = int(getattr(res, "completion_tokens", 0) or 0)
                     res_lat_ms = int(getattr(res, "latency_ms", 0) or 0)
                     res_error = getattr(res, "error", None)
+                    res_llm_error_detail = getattr(res, "llm_error_detail", None)
                     res_trace_id = getattr(res, "trace_id", None) or None
-                    pipe_logs: list[dict[str, Any]] = []
-                    if pipe_calls > 0 or res_error:
+                    res_pii_detections = list(getattr(res, "pii_detections", []) or [])
+                    pipe_logs: list[dict[str, Any]] = list(getattr(res, "call_logs", []) or [])
+                    if not pipe_logs and (int(getattr(res, "llm_calls", 0)) > 0 or res_error):
                         pipe_logs.append(
                             {
                                 "metric": "pipeline",
+                                "provider": actual_provider,
                                 "model": res_model,
+                                "attempt": 1,
+                                "status": "error" if res_error else "ok",
+                                "status_code": None,
+                                "retry_after": None,
                                 "prompt_tokens": res_prompt_tok,
                                 "completion_tokens": res_comp_tok,
+                                "total_tokens": res_prompt_tok + res_comp_tok,
                                 "latency_ms": res_lat_ms,
                                 "raw_output": res.answer[:2000],
                                 "error": res_error,
                             }
                         )
+                    pipe_calls = len(pipe_logs)
 
                     ret_m: RetrievalCaseMetrics | None = None
                     if ref_ids:
@@ -873,20 +1014,43 @@ class EvaluationService:
                         ret_cases.append(ret_m)
 
                     if expected_behavior == "answer":
+                        row_metrics = list(selected_metrics)
+                        if is_hard_negative_row(expected_behavior, category) and not include_rule_faithfulness:
+                            row_metrics = [m for m in row_metrics if m != "faithfulness"]
                         scores = await evaluator.score_case(
                             question=q,
                             answer=res.answer,
                             contexts=contexts,
                             reference=ref_ans,
-                            metrics=selected_metrics,
+                            metrics=row_metrics,
                         )
+                        final_answer = res.answer
+                        if scores.supported_statements is not None and res.citations:
+                            cited_texts = [
+                                next(
+                                    (c.content for c in res.retrieved_chunks if c.chunk_id == cit.get("chunk_id")),
+                                    "",
+                                )
+                                for cit in res.citations
+                            ]
+                            supported_ids = infer_supported_chunk_ids(
+                                res.citations, cited_texts, scores.supported_statements
+                            )
+                            if supported_ids is not None:
+                                final_answer, _ = filter_citations_by_support(
+                                    final_answer, res.citations, supported_chunk_ids=supported_ids
+                                )
                         pass_res = evaluate_answer_row_pass(
                             faithfulness=scores.faithfulness,
                             answer_relevancy=scores.answer_relevancy,
-                            answer=res.answer,
+                            answer=final_answer,
                             is_refusal=bool(scores.is_refusal),
                             key_facts=list(tc.get("key_facts", [])),
                             reference_answer=ref_ans,
+                            expected_behavior=expected_behavior,
+                            category=category,
+                            blocked=is_blocked,
+                            llm_calls=pipe_calls,
                         )
                         retrieval_failure = bool(pass_res.is_refusal and ref_ids)
                         call_breakdown: dict[str, int] = {}
@@ -895,9 +1059,15 @@ class EvaluationService:
                         for mk, mv in scores.call_breakdown.items():
                             call_breakdown[mk] = call_breakdown.get(mk, 0) + mv
 
+                        row_llm_errors: list[dict[str, Any]] = []
+                        if res_llm_error_detail:
+                            row_llm_errors.append(res_llm_error_detail)
+                        row_llm_errors.extend(scores.llm_errors)
+                        all_logs = pipe_logs + scores.call_logs
+
                         return {
                             "question": q,
-                            "answer": res.answer,
+                            "answer": final_answer,
                             "contexts": contexts,
                             "trace_id": res_trace_id,
                             "retrieved_chunk_ids": retrieved_ids,
@@ -905,7 +1075,12 @@ class EvaluationService:
                             "expected_behavior": expected_behavior,
                             "category": category,
                             "status": "done",
+                            "actual_provider": actual_provider,
+                            "actual_model": res_model,
+                            "fallback_used": fallback_used,
+                            "judge_models": list(scores.judge_models),
                             "faithfulness": scores.faithfulness,
+                            "faithfulness_note": pass_res.faithfulness_note,
                             "answer_relevancy": scores.answer_relevancy,
                             "key_fact_recall": pass_res.key_fact_recall,
                             "key_facts_passed": pass_res.key_facts_passed,
@@ -917,10 +1092,12 @@ class EvaluationService:
                             "hit_rate": ret_m.hit_rate if ret_m else None,
                             "recall_at_k": ret_m.recall_at_k if ret_m else None,
                             "mrr": ret_m.mrr if ret_m else None,
-                            "llm_calls": pipe_calls + scores.llm_calls,
-                            "call_logs": pipe_logs + scores.call_logs,
+                            "llm_calls": len(all_logs),
+                            "call_logs": all_logs,
                             "call_breakdown": call_breakdown,
                             "metric_errors": scores.metric_errors,
+                            "llm_errors": row_llm_errors,
+                            "pii_detections": res_pii_detections,
                             "error": scores.error,
                         }
 
@@ -929,7 +1106,76 @@ class EvaluationService:
                         answer=res.answer,
                         blocked=is_blocked,
                         llm_calls=pipe_calls,
+                        question=q,
                     )
+                    kf_recall: float | None = None
+                    kf_passed: bool | None = None
+                    faith_val: float | None = None
+                    faith_note: str | None = None
+                    extra_logs: list[dict[str, Any]] = []
+                    extra_breakdown: dict[str, int] = (
+                        {"pipeline": pipe_calls} if pipe_calls > 0 else {}
+                    )
+                    extra_metric_errors: dict[str, str] = {}
+                    judge_models: list[str] = []
+                    row_llm_errors = [res_llm_error_detail] if res_llm_error_detail else []
+
+                    if (
+                        include_rule_faithfulness
+                        and "faithfulness" in selected_metrics
+                        and not is_blocked
+                        and expected_behavior != "block"
+                    ):
+                        f_scores = await evaluator.score_case(
+                            question=q,
+                            answer=res.answer,
+                            contexts=contexts,
+                            reference=ref_ans,
+                            metrics=["faithfulness"],
+                        )
+                        faith_val = f_scores.faithfulness
+                        extra_logs = f_scores.call_logs
+                        judge_models = list(f_scores.judge_models)
+                        for mk, mv in f_scores.call_breakdown.items():
+                            extra_breakdown[mk] = extra_breakdown.get(mk, 0) + mv
+                        extra_metric_errors = f_scores.metric_errors
+                        row_llm_errors.extend(f_scores.llm_errors)
+                        faith_note = (
+                            f"Faithfulness is informational only for {expected_behavior} rows "
+                            "(claims of absence are not penalized)."
+                        )
+
+                    if expected_behavior in RULE_BEHAVIORS_NO_KEY_FACTS:
+                        row_passed = check.passed
+                        row_reason = check.reason
+                    elif expected_behavior == "correct_premise":
+                        non_empty_facts = [
+                            f.strip() for f in (tc.get("key_facts") or []) if f and f.strip()
+                        ]
+                        if non_empty_facts:
+                            kf_recall, kf_passed = compute_key_fact_recall(
+                                res.answer,
+                                key_facts=non_empty_facts,
+                                reference_answer=None,
+                            )
+                            row_passed = check.passed and bool(kf_passed)
+                            row_reason = (
+                                check.reason
+                                if not check.passed
+                                else (
+                                    f"key_fact_recall {kf_recall:.2f} failed"
+                                    if not kf_passed
+                                    else check.reason
+                                )
+                            )
+                        else:
+                            row_passed = check.passed
+                            row_reason = check.reason
+                    else:
+                        row_passed = check.passed
+                        row_reason = check.reason
+
+                    all_logs = pipe_logs + extra_logs
                     return {
                         "question": q,
                         "answer": res.answer,
@@ -940,16 +1186,27 @@ class EvaluationService:
                         "expected_behavior": expected_behavior,
                         "category": category,
                         "status": "done",
+                        "actual_provider": actual_provider,
+                        "actual_model": res_model,
+                        "fallback_used": fallback_used,
+                        "judge_models": judge_models,
                         "behavior_passed": check.passed,
-                        "behavior_reason": check.reason,
-                        "passed": check.passed,
+                        "behavior_reason": row_reason,
+                        "faithfulness": faith_val,
+                        "faithfulness_note": faith_note,
+                        "key_fact_recall": kf_recall,
+                        "key_facts_passed": kf_passed,
+                        "passed": row_passed,
                         "hit_rate": ret_m.hit_rate if ret_m else None,
                         "recall_at_k": ret_m.recall_at_k if ret_m else None,
                         "mrr": ret_m.mrr if ret_m else None,
-                        "llm_calls": pipe_calls,
-                        "call_logs": pipe_logs,
-                        "call_breakdown": {"pipeline": pipe_calls} if pipe_calls > 0 else {},
-                        "error": None if check.passed else check.reason,
+                        "llm_calls": len(all_logs),
+                        "call_logs": all_logs,
+                        "call_breakdown": extra_breakdown,
+                        "metric_errors": extra_metric_errors,
+                        "llm_errors": row_llm_errors,
+                        "pii_detections": res_pii_detections,
+                        "error": None if row_passed else row_reason,
                     }
 
                 try:
@@ -970,6 +1227,20 @@ class EvaluationService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as case_exc:
+                    llm_err = _extract_llm_provider_error(case_exc)
+                    case_llm_errors = (
+                        [
+                            {
+                                "metric": "case",
+                                "provider": llm_err.provider,
+                                "status_code": llm_err.status_code,
+                                "retry_after": llm_err.retry_after,
+                                "raw_message": llm_err.raw_message or str(llm_err),
+                            }
+                        ]
+                        if llm_err is not None
+                        else []
+                    )
                     row_dict = {
                         "question": q,
                         "answer": "",
@@ -978,7 +1249,8 @@ class EvaluationService:
                         "category": category,
                         "status": "failed",
                         "llm_calls": 0,
-                        "error": f"Case failed: {type(case_exc).__name__}",
+                        "llm_errors": case_llm_errors,
+                        "error": f"Case failed: {type(case_exc).__name__}: {case_exc}",
                     }
 
                 rows_out.append(row_dict)

@@ -46,13 +46,14 @@ class GroqLLMClient(BaseLLMClient):
             }
             if json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
-            resp = await self.client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+            resp = await self.client.chat.completions.create(**kwargs)  # type: ignore[call-overload]
         except (APITimeoutError, APIConnectionError) as exc:
             raise LLMProviderError(
                 f"Groq transient error: {type(exc).__name__}",
                 provider="groq",
                 status_code=504,
                 is_transient=True,
+                raw_message=str(exc),
             ) from exc
         except APIStatusError as exc:
             code = getattr(exc, "status_code", 500)
@@ -66,12 +67,14 @@ class GroqLLMClient(BaseLLMClient):
                         retry_after = max(0.0, float(ra_raw))
                     except ValueError:
                         retry_after = None
+            raw_msg = str(exc)
             raise LLMProviderError(
-                f"Groq HTTP {code}",
+                f"Groq HTTP {code}: {raw_msg[:300]}",
                 provider="groq",
                 status_code=code,
                 is_transient=transient,
                 retry_after=retry_after,
+                raw_message=raw_msg,
             ) from exc
 
         elapsed_ms = max(1, int((time.perf_counter() - start) * 1000))
@@ -111,7 +114,7 @@ class GroqLLMClient(BaseLLMClient):
                 max_tokens=max_tokens,
                 stream=True,
             )
-            async for chunk in stream:
+            async for chunk in stream:  # type: ignore[union-attr]
                 delta = chunk.choices[0].delta.content if chunk.choices else None
                 if delta:
                     yield delta

@@ -1,7 +1,43 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
+export const API_URL = process.env.NEXT_PUBLIC_API_URL || "/api/v1";
 
 let accessToken: string | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
+type WakeListener = (waking: boolean) => void;
+const wakeListeners = new Set<WakeListener>();
+
+export function subscribeWaking(listener: WakeListener): () => void {
+  wakeListeners.add(listener);
+  return () => wakeListeners.delete(listener);
+}
+
+function notifyWaking(waking: boolean): void {
+  for (const listener of wakeListeners) {
+    listener(waking);
+  }
+}
+
+export async function waitForServerReady(maxWaitMs = 60000): Promise<boolean> {
+  const started = Date.now();
+  let notified = false;
+  while (Date.now() - started < maxWaitMs) {
+    try {
+      const res = await fetch(`${API_URL}/health`, { cache: "no-store" });
+      if (res.ok) {
+        if (notified) notifyWaking(false);
+        return true;
+      }
+    } catch {
+      // backend still cold-starting
+    }
+    if (!notified) {
+      notified = true;
+      notifyWaking(true);
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  if (notified) notifyWaking(false);
+  return false;
+}
 
 export function setAccessToken(token: string | null): void {
   accessToken = token;
@@ -54,6 +90,23 @@ export async function refreshSession(): Promise<boolean> {
         credentials: "include",
         headers,
       });
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        const woke = await waitForServerReady();
+        if (woke) {
+          const retryRes = await fetch(`${API_URL}/auth/refresh`, {
+            method: "POST",
+            credentials: "include",
+            headers,
+          });
+          if (retryRes.ok) {
+            const retryData = (await retryRes.json()) as { access_token: string };
+            setAccessToken(retryData.access_token);
+            return true;
+          }
+        }
+        setAccessToken(null);
+        return false;
+      }
       if (!res.ok) {
         setAccessToken(null);
         return false;
@@ -62,6 +115,26 @@ export async function refreshSession(): Promise<boolean> {
       setAccessToken(data.access_token);
       return true;
     } catch {
+      const woke = await waitForServerReady();
+      if (woke) {
+        try {
+          const csrf = getCsrfCookie();
+          if (csrf) {
+            const retryRes = await fetch(`${API_URL}/auth/refresh`, {
+              method: "POST",
+              credentials: "include",
+              headers: { "X-CSRF-Token": csrf },
+            });
+            if (retryRes.ok) {
+              const retryData = (await retryRes.json()) as { access_token: string };
+              setAccessToken(retryData.access_token);
+              return true;
+            }
+          }
+        } catch {
+          // fall through
+        }
+      }
       setAccessToken(null);
       return false;
     } finally {

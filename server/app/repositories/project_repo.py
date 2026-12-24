@@ -16,7 +16,9 @@ class ProjectRepository:
         self.pipelines = db["pipelines"]
         self.documents = db["documents"]
 
-    async def create(self, owner_id: str, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    async def create(
+        self, owner_id: str, name: str, *, default_model: str | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         now = datetime.now(UTC)
         proj_doc: dict[str, Any] = {
             "owner_id": owner_id,
@@ -29,7 +31,9 @@ class ProjectRepository:
         proj_doc["_id"] = res.inserted_id
         project_id = str(res.inserted_id)
 
-        default_cfg = PipelineConfig()
+        default_cfg = (
+            PipelineConfig(model=default_model) if default_model else PipelineConfig()
+        )
         pipe_doc: dict[str, Any] = {
             "owner_id": owner_id,
             "project_id": project_id,
@@ -72,16 +76,19 @@ class ProjectRepository:
             return_document=True,
         )
 
-    async def delete_with_cascade(self, owner_id: str, project_id: str) -> list[str] | None:
+    async def delete_with_cascade(
+        self, owner_id: str, project_id: str
+    ) -> list[dict[str, Any]] | None:
         oid = parse_object_id(project_id, "project_id")
         deleted = await self.projects.find_one_and_delete({"_id": oid, "owner_id": owner_id})
         if deleted is None:
             return None
 
-        stored_names: list[str] = [
-            doc["stored_name"]
+        file_refs: list[dict[str, Any]] = [
+            {"stored_name": doc.get("stored_name"), "gridfs_id": doc.get("gridfs_id")}
             async for doc in self.documents.find(
-                {"owner_id": owner_id, "project_id": project_id}, {"stored_name": 1}
+                {"owner_id": owner_id, "project_id": project_id},
+                {"stored_name": 1, "gridfs_id": 1},
             )
         ]
         for coll_name in (
@@ -97,7 +104,7 @@ class ProjectRepository:
             await self.db[coll_name].delete_many(
                 {"owner_id": owner_id, "project_id": project_id}
             )
-        return stored_names
+        return file_refs
 
     async def get_doc_counts(self, owner_id: str, project_id: str) -> tuple[int, int, int]:
         total = await self.documents.count_documents(

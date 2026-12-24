@@ -1,3 +1,5 @@
+import asyncio
+import time
 from typing import Any
 
 from pymongo.asynchronous.database import AsyncDatabase
@@ -6,6 +8,7 @@ from app.api.deps import UserContext
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.logging import get_logger
+from app.core.security import decrypt_user_provider_keys
 from app.evaluation.ragas_runner import RagasEvaluator
 from app.rag.embeddings import EmbeddingProvider
 from app.rag.pipeline import RAGPipeline
@@ -13,13 +16,14 @@ from app.repositories.evaluation_repo import EvaluationRepository
 from app.repositories.experiment_repo import ExperimentRepository
 from app.repositories.job_repo import JobRepository
 from app.repositories.project_repo import ProjectRepository
+from app.repositories.user_repo import UserRepository
 from app.schemas.common import PaginatedResponse
 from app.schemas.experiment import (
     ExperimentCreate,
     ExperimentResponse,
     ExperimentSweepRequest,
 )
-from app.schemas.pipeline import PipelineConfig
+from app.schemas.pipeline import PipelineConfig, resolve_pipeline_config
 
 logger = get_logger(__name__)
 
@@ -45,6 +49,9 @@ def to_experiment_response(doc: dict[str, Any]) -> ExperimentResponse:
         avg_latency_ms=int(doc.get("avg_latency_ms", 0)),
         avg_tokens=int(doc.get("avg_tokens", 0)),
         status=doc["status"],
+        progress_done=int(doc.get("progress_done", 0)),
+        progress_total=int(doc.get("progress_total", 0)),
+        current_step=doc.get("current_step"),
         error=doc.get("error"),
         created_at=doc["created_at"],
     )
@@ -80,8 +87,10 @@ class ExperimentService:
             raise NotFoundError("Project not found")
         pipe_doc = await self.proj_repo.get_current_pipeline(owner_id, body.project_id)
         version = int(pipe_doc["version"]) if pipe_doc else 1
-        cfg = body.config or (
-            PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig()
+        cfg = resolve_pipeline_config(
+            body.config
+            or (PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig()),
+            self.settings,
         )
         name = body.name or f"{cfg.retrieval_mode}-{cfg.chunk_size}-k{cfg.top_k}"
         ds_id, ds_name = await self._resolve_dataset(owner_id, body.project_id, body.dataset_id)
@@ -96,6 +105,9 @@ class ExperimentService:
                 "dataset_id": ds_id,
                 "dataset_name": ds_name,
                 "status": "running",
+                "progress_done": 0,
+                "progress_total": 0,
+                "current_step": "Queued",
                 "faithfulness": 0.0,
                 "answer_relevancy": 0.0,
                 "context_recall": 0.0,
@@ -120,7 +132,10 @@ class ExperimentService:
             raise NotFoundError("Project not found")
         pipe_doc = await self.proj_repo.get_current_pipeline(owner_id, body.project_id)
         version = int(pipe_doc["version"]) if pipe_doc else 1
-        base_cfg = PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig()
+        base_cfg = resolve_pipeline_config(
+            PipelineConfig(**pipe_doc["config"]) if pipe_doc else PipelineConfig(),
+            self.settings,
+        )
         ds_id, ds_name = await self._resolve_dataset(owner_id, body.project_id, body.dataset_id)
 
         created_docs: list[dict[str, Any]] = []
@@ -185,8 +200,18 @@ class ExperimentService:
                 else [{"question": q, "reference_answer": None} for q in _DEFAULT_PROBE_QUESTIONS]
             )
 
+            user_settings = await UserRepository(self.db).get_user_settings(user_ctx.id)
+            user_groq_key, user_gemini_key = decrypt_user_provider_keys(
+                user_settings, self.settings.fernet_key
+            )
+
             rag = RAGPipeline(self.db, self.settings)
-            evaluator = RagasEvaluator(self.db, self.settings)
+            evaluator = RagasEvaluator(
+                self.db,
+                self.settings,
+                user_groq_key=user_groq_key,
+                user_gemini_key=user_gemini_key,
+            )
 
             total = max(len(experiment_ids), 1)
             exps = await self.exp_repo.get_many_by_ids(user_ctx.id, experiment_ids)
@@ -210,21 +235,72 @@ class ExperimentService:
                     lats: list[int] = []
                     toks: list[int] = []
 
-                    for case in test_cases:
-                        res = await rag.run(
-                            config=cfg,
-                            pipeline_version=ver,
-                            project_id=project_id,
-                            question=str(case["question"]),
-                            user_ctx=user_ctx,
-                            embedder=embedder,
-                            save_trace=False,
+                    total_q = len(test_cases)
+                    q_timeout = self.settings.eval_question_timeout_seconds
+                    logger.info(
+                        "Experiment run started",
+                        extra={
+                            "exp_id": exp_id,
+                            "exp_name": exp_doc.get("name"),
+                            "mode": cfg.retrieval_mode,
+                            "chunk_size": cfg.chunk_size,
+                            "top_k": cfg.top_k,
+                            "model": cfg.model,
+                            "questions": total_q,
+                        },
+                    )
+                    for q_idx, case in enumerate(test_cases):
+                        t_q = time.perf_counter()
+                        await self.exp_repo.update_progress(
+                            user_ctx.id,
+                            exp_id,
+                            progress_done=q_idx,
+                            progress_total=total_q,
+                            current_step=f"Q{q_idx + 1}/{total_q}: Retrieving & generating answer…",
                         )
-                        scores = await evaluator.score_case(
-                            question=str(case["question"]),
-                            answer=res.answer,
-                            contexts=[c.content for c in res.retrieved_chunks],
-                            reference=case.get("reference_answer"),
+
+                        async def _run_case(
+                            case: dict[str, Any] = case,
+                            q_idx: int = q_idx,
+                            exp_id: str = exp_id,
+                            cfg: PipelineConfig = cfg,
+                            ver: int = ver,
+                            total_q: int = total_q,
+                        ) -> tuple[Any, Any]:
+                            res = await rag.run(
+                                config=cfg,
+                                pipeline_version=ver,
+                                project_id=project_id,
+                                question=str(case["question"]),
+                                user_ctx=user_ctx,
+                                embedder=embedder,
+                                save_trace=False,
+                            )
+                            await self.exp_repo.update_progress(
+                                user_ctx.id,
+                                exp_id,
+                                progress_done=q_idx,
+                                progress_total=total_q,
+                                current_step=f"Q{q_idx + 1}/{total_q}: Scoring faithfulness & relevancy…",
+                            )
+                            scores = await evaluator.score_case(
+                                question=str(case["question"]),
+                                answer=res.answer,
+                                contexts=[c.content for c in res.retrieved_chunks],
+                                reference=case.get("reference_answer"),
+                            )
+                            return res, scores
+
+                        res, scores = await asyncio.wait_for(_run_case(), timeout=q_timeout)
+                        logger.info(
+                            "Experiment question finished",
+                            extra={
+                                "exp_id": exp_id,
+                                "question_idx": f"{q_idx + 1}/{total_q}",
+                                "elapsed_s": round(time.perf_counter() - t_q, 2),
+                                "faithfulness": scores.faithfulness,
+                                "relevancy": scores.answer_relevancy,
+                            },
                         )
                         faiths.append(float(scores.faithfulness or 0.0))
                         rels.append(float(scores.answer_relevancy or 0.0))
@@ -242,13 +318,25 @@ class ExperimentService:
                         context_recall=round(sum(recs) / n, 4),
                         avg_latency_ms=int(sum(lats) / n),
                         avg_tokens=int(sum(toks) / n),
+                        progress_done=total_q,
+                        progress_total=total_q,
+                        current_step="Completed",
+                    )
+                    logger.info(
+                        "Experiment run completed",
+                        extra={"exp_id": exp_id, "exp_name": exp_doc.get("name")},
                     )
                 except Exception as exc:
                     err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    logger.warning(
+                        "Experiment run failed",
+                        extra={"exp_id": exp_id, "error": err_msg[:240]},
+                    )
                     await self.exp_repo.update_result(
                         user_ctx.id,
                         exp_id,
                         status="failed",
+                        current_step="Failed",
                         error=err_msg[:240],
                     )
                 await self.job_repo.update_status(

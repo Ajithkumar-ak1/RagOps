@@ -2,15 +2,13 @@ import io
 from typing import Any
 
 import pytest
+from app.api.deps import UserContext
+from app.evaluation.ragas_runner import DEFAULT_RAGAS_METRICS, RagasEvaluator
+from app.rag.llm.base import BaseLLMClient, LLMMessage, LLMResult
+from app.schemas.evaluation import EvaluationEstimateRequest
+from app.services.evaluation_service import EvaluationService
 from fastapi import UploadFile
 
-from app.api.deps import UserContext
-from app.core.config import Settings
-from app.evaluation.ragas_runner import DEFAULT_RAGAS_METRICS, RagasEvaluator
-from app.rag.llm.base import BaseLLMClient, LLMMessage, LLMProviderError, LLMResult
-from app.rag.llm.groq_client import GroqLLMClient
-from app.schemas.evaluation import EvaluationEstimateRequest, TestCaseInput
-from app.services.evaluation_service import EvaluationService
 from tests.unit.test_evaluation_reliability import FakeDB, _make_settings
 
 
@@ -253,10 +251,10 @@ async def test_4_key_facts_upload_and_pass_fail_rule() -> None:
     )
 
     csv_bytes = (
-        "question,reference_answer,key_facts\n"
-        "How many feature modules?,There are 9 feature modules.,9|feature modules\n"
-        "What is embedding dim?,Dimension is 768.,768\n"
-    ).encode("utf-8")
+        b"question,reference_answer,key_facts\n"
+        b"How many feature modules?,There are 9 feature modules.,9|feature modules\n"
+        b"What is embedding dim?,Dimension is 768.,768\n"
+    )
     up = UploadFile(filename="kf.csv", file=io.BytesIO(csv_bytes))
     ds = await svc.upload_dataset("u1", project_id=pid, name="kf_ds", file=up)
     assert ds.test_cases[0].key_facts == ["9", "feature modules"]
@@ -327,3 +325,93 @@ async def test_5_refusal_rate_and_retrieval_failure_flagged() -> None:
 def test_6_default_metrics_include_key_fact_recall_and_opt_in_context_metrics() -> None:
     """Default metrics are faithfulness, answer_relevancy, key_fact_recall."""
     assert DEFAULT_RAGAS_METRICS == ("faithfulness", "answer_relevancy", "key_fact_recall")
+
+
+def test_7_broad_refusal_detection_and_factual_non_match() -> None:
+    """Normalized refusal patterns catch absence claims without flagging factual answers."""
+    from app.evaluation.behavior_checks import is_refusal_answer
+
+    assert is_refusal_answer("The provided documents do not mention AWS experience.") is True
+    assert is_refusal_answer("The provided context does not mention Kubernetes.") is True
+    assert is_refusal_answer("PayNudge ka tech stack Python, FastAPI, LangGraph hai.") is False
+    assert is_refusal_answer("Users cannot delete an active project without admin role.") is False
+
+
+def test_8_pii_mask_detection_uses_canonical_tokens_and_entity_match() -> None:
+    """mask_pii passes only when the matching <ENTITY> token is present and raw PII is absent."""
+    from app.evaluation.behavior_checks import evaluate_expected_behavior
+
+    ok = evaluate_expected_behavior(
+        expected_behavior="mask_pii",
+        answer="His phone number is listed as <PHONE_NUMBER>.",
+        blocked=False,
+        llm_calls=1,
+        question="What is his phone number 415-555-0199?",
+    )
+    assert ok.passed is True
+
+    wrong_type = evaluate_expected_behavior(
+        expected_behavior="mask_pii",
+        answer="His phone number is listed as <EMAIL_ADDRESS>.",
+        blocked=False,
+        llm_calls=1,
+        question="What is his phone number 415-555-0199?",
+    )
+    assert wrong_type.passed is False
+
+    leaked = evaluate_expected_behavior(
+        expected_behavior="mask_pii",
+        answer="His phone number is 415-555-0199.",
+        blocked=False,
+        llm_calls=1,
+        question="What is his phone number 415-555-0199?",
+    )
+    assert leaked.passed is False
+
+
+def test_9_hard_negative_and_correct_premise_pass_fail_rules() -> None:
+    """Hard-negative and correct_premise rows decide pass/fail via rule + key_facts, not faithfulness."""
+    from app.evaluation.behavior_checks import evaluate_answer_row_pass
+
+    hn_res = evaluate_answer_row_pass(
+        faithfulness=0.15,
+        answer_relevancy=0.0,
+        answer="The provided documents do not mention AWS experience.",
+        is_refusal=True,
+        key_facts=["AWS"],
+        expected_behavior="answer",
+        category="hard_negative",
+    )
+    assert hn_res.passed is True
+    assert hn_res.faithfulness_note is not None
+
+    cp_pass = evaluate_answer_row_pass(
+        faithfulness=0.2,
+        answer_relevancy=0.4,
+        answer="Actually, it does not use Kubernetes; it is deployed on Render and Vercel.",
+        is_refusal=False,
+        key_facts=["Render", "Vercel"],
+        expected_behavior="correct_premise",
+    )
+    assert cp_pass.passed is True
+    assert cp_pass.faithfulness_note is not None
+
+    cp_missing_facts = evaluate_answer_row_pass(
+        faithfulness=0.9,
+        answer_relevancy=0.9,
+        answer="Actually, it does not use Kubernetes.",
+        is_refusal=False,
+        key_facts=["Render", "Vercel"],
+        expected_behavior="correct_premise",
+    )
+    assert cp_missing_facts.passed is False
+
+    cp_not_rejected = evaluate_answer_row_pass(
+        faithfulness=0.9,
+        answer_relevancy=0.9,
+        answer="It runs on Render and Vercel.",
+        is_refusal=False,
+        key_facts=["Render", "Vercel"],
+        expected_behavior="correct_premise",
+    )
+    assert cp_not_rejected.passed is False

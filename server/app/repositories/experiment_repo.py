@@ -48,6 +48,27 @@ class ExperimentRepository:
         cursor = self.experiments.find({"_id": {"$in": oids}, "owner_id": owner_id})
         return [doc async for doc in cursor]
 
+    async def update_progress(
+        self,
+        owner_id: str,
+        experiment_id: str,
+        *,
+        progress_done: int,
+        progress_total: int,
+        current_step: str,
+    ) -> None:
+        oid = parse_object_id(experiment_id, "experiment_id")
+        await self.experiments.update_one(
+            {"_id": oid, "owner_id": owner_id},
+            {
+                "$set": {
+                    "progress_done": progress_done,
+                    "progress_total": progress_total,
+                    "current_step": current_step,
+                }
+            },
+        )
+
     async def update_result(
         self,
         owner_id: str,
@@ -59,22 +80,30 @@ class ExperimentRepository:
         context_recall: float = 0.0,
         avg_latency_ms: int = 0,
         avg_tokens: int = 0,
+        progress_done: int | None = None,
+        progress_total: int | None = None,
+        current_step: str | None = None,
         error: str | None = None,
     ) -> None:
         oid = parse_object_id(experiment_id, "experiment_id")
+        updates: dict[str, Any] = {
+            "status": status,
+            "faithfulness": faithfulness,
+            "answer_relevancy": answer_relevancy,
+            "context_recall": context_recall,
+            "avg_latency_ms": avg_latency_ms,
+            "avg_tokens": avg_tokens,
+            "error": error,
+        }
+        if progress_done is not None:
+            updates["progress_done"] = progress_done
+        if progress_total is not None:
+            updates["progress_total"] = progress_total
+        if current_step is not None:
+            updates["current_step"] = current_step
         await self.experiments.update_one(
             {"_id": oid, "owner_id": owner_id},
-            {
-                "$set": {
-                    "status": status,
-                    "faithfulness": faithfulness,
-                    "answer_relevancy": answer_relevancy,
-                    "context_recall": context_recall,
-                    "avg_latency_ms": avg_latency_ms,
-                    "avg_tokens": avg_tokens,
-                    "error": error,
-                }
-            },
+            {"$set": updates},
         )
 
     async def delete_by_id(self, owner_id: str, experiment_id: str) -> bool:

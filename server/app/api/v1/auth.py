@@ -6,7 +6,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 from app.api.deps import UserContext, get_app_settings, get_current_user, get_database
 from app.core.config import Settings
 from app.core.csrf import CSRF_COOKIE_NAME, verify_csrf
-from app.core.rate_limit import get_ip_key, get_login_key, limiter
+from app.core.rate_limit import get_client_ip, get_ip_key, get_login_key, limiter
 from app.core.security import generate_csrf_token
 from app.repositories.user_repo import UserRepository
 from app.schemas.auth import (
@@ -62,7 +62,7 @@ def _clear_auth_cookies(response: Response, settings: Settings) -> None:
 
 def _client_meta(request: Request) -> tuple[str, str]:
     ua = request.headers.get("user-agent", "")
-    ip = request.client.host if request.client else "unknown"
+    ip = get_client_ip(request)
     return ua, ip
 
 

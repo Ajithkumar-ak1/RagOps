@@ -119,7 +119,7 @@ function ProjectDetailInner() {
           setStreamingText((prev) => prev + delta),
         ),
       );
-    } catch (ex) {
+    } catch {
       try {
         setRes(await query(p.id, q.trim(), selectedVersion));
       } catch (ex2) {
@@ -212,6 +212,10 @@ function ProjectDetailInner() {
               }}
             />
           </label>
+          <p className="cap" style={{ marginTop: 8, color: "var(--warn, #d97706)" }}>
+            Notice: Free-tier LLM providers (Groq / Gemini) may use submitted prompts and document
+            excerpts to improve their models. Do not upload confidential documents.
+          </p>
           {p.docs.length ? (
             <table className="tbl">
               <tbody>

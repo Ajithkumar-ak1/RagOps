@@ -1,14 +1,15 @@
 import argparse
 import asyncio
 import os
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from app.api.deps import UserContext
 from app.core.config import Settings, get_settings
 from app.core.security import hash_password
+from app.db import gridfs as gridfs_storage
 from app.db.client import close_db, connect_db
 from app.db.indexes import ensure_indexes
 from app.evaluation.ragas_runner import RagasEvaluator
@@ -183,8 +184,6 @@ async def _ingest_seed_docs(
     embedder: EmbeddingProvider,
 ) -> list[dict[str, Any]]:
     doc_repo = DocumentRepository(db)
-    upload_dir = Path(settings.upload_dir)
-    await asyncio.to_thread(upload_dir.mkdir, parents=True, exist_ok=True)
     chunking_hash = compute_chunking_hash(
         cfg.chunk_strategy, cfg.chunk_size, cfg.chunk_overlap
     )
@@ -192,14 +191,26 @@ async def _ingest_seed_docs(
 
     for filename, text in docs_map.items():
         stored_name = f"{uuid.uuid4().hex}.md"
-        await asyncio.to_thread((upload_dir / stored_name).write_text, text, encoding="utf-8")
+        raw_bytes = text.encode("utf-8")
+        gridfs_id = await gridfs_storage.upload_bytes(
+            db,
+            filename=filename,
+            data=raw_bytes,
+            metadata={
+                "owner_id": owner_id,
+                "project_id": project_id,
+                "stored_name": stored_name,
+                "file_type": "md",
+            },
+        )
         doc = await doc_repo.create_document(
             owner_id=owner_id,
             project_id=project_id,
             filename=filename,
             stored_name=stored_name,
+            gridfs_id=gridfs_id,
             file_type="md",
-            size=len(text.encode("utf-8")),
+            size=len(raw_bytes),
         )
         doc_id = str(doc["_id"])
         chunks = chunk_pages(
@@ -235,10 +246,23 @@ async def _ingest_seed_docs(
     return all_chunks
 
 
-async def seed_database(*, reset: bool = False, offline: bool = False) -> None:
+async def seed_database(
+    *, reset: bool = False, offline: bool = False, allow_prod: bool = False
+) -> None:
     settings = get_settings()
+    if settings.env == "production" and not allow_prod:
+        raise RuntimeError(
+            "Refusing to run dev seed in ENV=production without --allow-prod"
+        )
     if offline:
         settings = settings.model_copy(update={"offline_mode": True})
+
+    if settings.env == "production":
+        seed_password = os.environ.get("DEMO_USER_PASSWORD") or secrets.token_urlsafe(18)
+        generated_random_pw = not bool(os.environ.get("DEMO_USER_PASSWORD"))
+    else:
+        seed_password = DEMO_PASSWORD
+        generated_random_pw = False
 
     db = await connect_db(settings)
     await ensure_indexes(db, embedding_dimension=settings.embedding_dimension)
@@ -273,8 +297,10 @@ async def seed_database(*, reset: bool = False, offline: bool = False) -> None:
     user = await user_repo.create_user(
         name=DEMO_NAME,
         email=DEMO_EMAIL,
-        password_hash=hash_password(DEMO_PASSWORD),
+        password_hash=hash_password(seed_password),
     )
+    if generated_random_pw:
+        print(f"Created production seed user {DEMO_EMAIL} with one-time random password: {seed_password}")
     owner_id = str(user["_id"])
     user_ctx = UserContext(id=owner_id, name=DEMO_NAME, email=DEMO_EMAIL)
     embedder: EmbeddingProvider = (
@@ -555,8 +581,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Seed RAGOps database")
     parser.add_argument("--reset", action="store_true", help="Reset demo user data before seeding")
     parser.add_argument("--offline", action="store_true", help="Use deterministic offline providers")
+    parser.add_argument(
+        "--allow-prod",
+        action="store_true",
+        help="Allow seeding in ENV=production (generates random password if DEMO_USER_PASSWORD unset)",
+    )
     args = parser.parse_args()
-    asyncio.run(seed_database(reset=args.reset, offline=args.offline))
+    asyncio.run(seed_database(reset=args.reset, offline=args.offline, allow_prod=args.allow_prod))
 
 
 if __name__ == "__main__":

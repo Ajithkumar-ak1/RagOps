@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from app.schemas.common import StrictBaseModel
 from app.schemas.pipeline import PipelineConfig
+from app.schemas.trace import PIIDetectionSchema
 
 EvalStatus = Literal["running", "partial", "done", "failed"]
 BaselineComparisonStatus = Literal["passed", "regressed", "no_baseline"]
@@ -59,6 +60,7 @@ class EvaluationRunRequest(StrictBaseModel):
     sample_size: int | None = Field(default=None, ge=1, le=500)
     categories: list[str] | None = None
     metrics: list[RagasMetricName] | None = None
+    include_rule_faithfulness: bool = False
 
 
 class EvaluationEstimateRequest(StrictBaseModel):
@@ -68,6 +70,7 @@ class EvaluationEstimateRequest(StrictBaseModel):
     categories: list[str] | None = None
     metrics: list[RagasMetricName] | None = None
     pipeline_version: int | None = Field(default=None, ge=1)
+    include_rule_faithfulness: bool = False
 
 
 class EvaluationEstimateResponse(BaseModel):
@@ -86,12 +89,26 @@ class EvaluationEstimateResponse(BaseModel):
 
 class LLMCallLog(BaseModel):
     metric: str
+    provider: str = ""
     model: str = ""
+    attempt: int = 1
+    status: str = "ok"
+    status_code: int | None = None
+    retry_after: float | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    total_tokens: int = 0
     latency_ms: int = 0
     raw_output: str = ""
     error: str | None = None
+
+
+class LLMErrorDetail(BaseModel):
+    metric: str = ""
+    provider: str = ""
+    status_code: int | None = None
+    retry_after: float | None = None
+    raw_message: str = ""
 
 
 class EvaluationRowResponse(BaseModel):
@@ -104,9 +121,14 @@ class EvaluationRowResponse(BaseModel):
     expected_behavior: str = "answer"
     category: str | None = None
     status: str = "done"
+    actual_provider: str = ""
+    actual_model: str = ""
+    fallback_used: bool = False
+    judge_models: list[str] = Field(default_factory=list)
     behavior_passed: bool | None = None
     behavior_reason: str | None = None
     faithfulness: float | None = None
+    faithfulness_note: str | None = None
     answer_relevancy: float | None = None
     key_fact_recall: float | None = None
     key_facts_passed: bool | None = None
@@ -122,6 +144,8 @@ class EvaluationRowResponse(BaseModel):
     call_logs: list[LLMCallLog] = Field(default_factory=list)
     call_breakdown: dict[str, int] = Field(default_factory=dict)
     metric_errors: dict[str, str] = Field(default_factory=dict)
+    llm_errors: list[LLMErrorDetail] = Field(default_factory=list)
+    pii_detections: list[PIIDetectionSchema] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -138,6 +162,9 @@ class EvaluationMetricsSummary(BaseModel):
     incomplete_count: int = 0
     total_llm_calls: int = 0
     call_breakdown: dict[str, int] = Field(default_factory=dict)
+    fallback_row_count: int = 0
+    actual_models: list[str] = Field(default_factory=list)
+    actual_judge_models: list[str] = Field(default_factory=list)
     hit_rate: float | None = None
     recall_at_k: float | None = None
     mrr: float | None = None
@@ -161,10 +188,12 @@ class EvaluationRunResponse(BaseModel):
     )
     selected_categories: list[str] = Field(default_factory=list)
     sample_size: int | None = None
+    include_rule_faithfulness: bool = False
     metrics: EvaluationMetricsSummary = Field(default_factory=EvaluationMetricsSummary)
     rows: list[EvaluationRowResponse] = Field(default_factory=list)
     delta_faithfulness: float | None = None
     comparison_status: BaselineComparisonStatus = "no_baseline"
+    baseline_comparison_warning: str | None = None
     threshold: float = -0.02
     error: str | None = None
     created_at: datetime

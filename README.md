@@ -64,6 +64,8 @@ NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1 npm run dev
 
 ## Security
 
+- **Free-Tier LLM Provider Notice**: Free-tier LLM providers (Groq / Gemini) may use submitted prompts and document excerpts to improve their models. Do not upload confidential, proprietary, or sensitive documents.
+
 - **Password Hashing**: Argon2id (`argon2-cffi`) with constant-time dummy verification on unknown emails and password complexity enforcement (`min_length=10`, uppercase, lowercase, digit); duplicate-email registration returns a generic conflict message to prevent enumeration.
 - **JWT & Refresh Rotation with Reuse Detection**: Short-lived 15-minute access JWTs (`sub`, `iat`, `exp`, `jti`, `type`) held in memory only; opaque refresh tokens stored as SHA-256 hashes in `refresh_tokens` inside `HttpOnly`, `SameSite=Lax`, `Path=/api/v1/auth` cookies. Refreshing rotates the token and revokes the entire `family_id` on replay/reuse.
 - **CSRF Protection**: Double-submit `csrf_token` cookie paired with `X-CSRF-Token` header verification on `/auth/refresh` and `/auth/logout`.

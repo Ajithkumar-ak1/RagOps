@@ -1,6 +1,6 @@
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -10,16 +10,17 @@ from app.api.deps import UserContext
 from app.core.config import Settings
 from app.core.security import decrypt_secret
 from app.guardrails.citations import apply_citations_and_pii
-from app.guardrails.input_checks import check_input_safety
-from app.guardrails.pii import process_pii
+from app.guardrails.input_checks import InputCheckResult, check_input_safety
+from app.guardrails.pii import build_runtime_pii_allowlist, process_pii
 from app.rag.embeddings import EmbeddingProvider, build_embedding_provider
 from app.rag.llm.base import LLMProviderError
 from app.rag.llm.router import LLMRouter, build_llm_router
 from app.rag.prompt import CANARY_TOKEN, build_rag_messages, redact_prompt_for_trace
 from app.rag.retriever import RetrievedChunk, Retriever
+from app.repositories.document_repo import DocumentRepository
 from app.repositories.trace_repo import TraceRepository
 from app.repositories.user_repo import UserRepository
-from app.schemas.pipeline import PipelineConfig
+from app.schemas.pipeline import PIIMode, PipelineConfig, resolve_pipeline_config
 from app.tracing.tracer import PipelineTracer
 
 
@@ -41,6 +42,10 @@ class PipelineRunResult:
     blocked: bool = False
     error: str | None = None
     llm_calls: int = 0
+    llm_error_detail: dict[str, Any] | None = None
+    actual_provider: str = ""
+    call_logs: list[dict[str, Any]] = field(default_factory=list)
+    pii_detections: list[dict[str, Any]] = field(default_factory=list)
 
 
 class RAGPipeline:
@@ -50,6 +55,7 @@ class RAGPipeline:
         self.db = db
         self.settings = settings
         self.retriever = Retriever(db, settings)
+        self.doc_repo = DocumentRepository(db)
         self.trace_repo = TraceRepository(db)
         self.user_repo = UserRepository(db)
 
@@ -73,6 +79,7 @@ class RAGPipeline:
         force_output_guard: bool | None = None,
         interactive: bool = False,
     ) -> PipelineRunResult:
+        config = resolve_pipeline_config(config, self.settings)
         tracer = PipelineTracer()
         user_settings = await self._load_user_settings(user_ctx.id)
 
@@ -105,8 +112,9 @@ class RAGPipeline:
         )
 
         # Respect user settings overrides for demo toggles
-        effective_pii_mode = force_pii_mode or (
-            config.pii_mode if user_settings.get("pii_masking", True) else "off"
+        effective_pii_mode: PIIMode = (
+            force_pii_mode  # type: ignore[assignment]
+            or (config.pii_mode if user_settings.get("pii_masking", True) else "off")
         )
         effective_output_guard = (
             force_output_guard
@@ -129,15 +137,19 @@ class RAGPipeline:
         # 2. pii_check (query) + input safety
         pii_start = tracer.now_ms()
         t_pii = time.perf_counter()
-        pii_allowlist = list(config.pii_allowlist)
-        if project_name:
-            pii_allowlist.append(project_name)
+        project_chunks = await self.doc_repo.list_project_chunks(user_ctx.id, project_id)
+        pii_allowlist = build_runtime_pii_allowlist(
+            project_chunks, extra_terms=list(config.pii_allowlist)
+        )
         pii_res = process_pii(
             question,
-            mode=effective_pii_mode,  # type: ignore[arg-type]
+            mode=effective_pii_mode,
             entities=config.pii_entities,
             allow_list=pii_allowlist,
         )
+        pii_detections: list[dict[str, Any]] = [
+            {**det, "source": "query"} for det in pii_res.detections
+        ]
         trace_question_redacted = (
             pii_res.text
             if effective_pii_mode == "mask"
@@ -201,6 +213,7 @@ class RAGPipeline:
                         "fallback_used": False,
                         "fallback_reason": None,
                         "pii_entity_counts": pii_res.entity_counts,
+                        "pii_detections": pii_detections,
                         "redacted_prompt": f"[USER]\n{trace_question_redacted}",
                         "config_snapshot": config.model_dump(),
                         "stages": [s.to_dict() for s in tracer.stages],
@@ -226,6 +239,8 @@ class RAGPipeline:
                 fallback_reason=None,
                 blocked=True,
                 error=input_safety.matched_rule,
+                actual_provider=config.llm_provider,
+                pii_detections=pii_detections,
             )
 
         # 3. query_embedding
@@ -279,17 +294,21 @@ class RAGPipeline:
         # 5. context_and_prompt (also PII-check retrieved chunks)
         ctx_start = tracer.now_ms()
         t_ctx = time.perf_counter()
+        if chunks:
+            pii_allowlist = build_runtime_pii_allowlist(chunks, extra_terms=pii_allowlist)
         masked_chunks: list[RetrievedChunk] = []
         chunk_entity_counts: dict[str, int] = dict(pii_res.entity_counts)
         for ch in chunks:
             ch_pii = process_pii(
                 ch.content,
-                mode=effective_pii_mode,  # type: ignore[arg-type]
+                mode=effective_pii_mode,
                 entities=config.pii_entities,
                 allow_list=pii_allowlist,
             )
             for k, v in ch_pii.entity_counts.items():
                 chunk_entity_counts[k] = chunk_entity_counts.get(k, 0) + v
+            for det in ch_pii.detections:
+                pii_detections.append({**det, "source": "chunk"})
             masked_chunks.append(
                 RetrievedChunk(
                     chunk_id=ch.chunk_id,
@@ -325,14 +344,17 @@ class RAGPipeline:
         llm_start = tracer.now_ms()
         t_llm = time.perf_counter()
         llm_error: str | None = None
+        llm_error_detail: dict[str, Any] | None = None
         fallback_used = False
         fallback_reason: str | None = None
         provider_label: str = config.llm_provider
+        actual_provider: str = config.llm_provider
         model_used = config.model
         p_tok = 0
         c_tok = 0
         t_tok = 0
         llm_calls = 0
+        call_logs: list[dict[str, Any]] = []
         raw_answer = ""
 
         try:
@@ -344,11 +366,11 @@ class RAGPipeline:
                 max_tokens=config.max_tokens,
                 simulate_primary_failure=simulate_groq_failure,
             )
-            llm_calls = routed.attempts
             raw_answer = routed.result.content
             fallback_used = routed.fallback_used
             fallback_reason = routed.fallback_reason
             model_used = routed.result.model
+            actual_provider = routed.result.provider
             provider_label = (
                 f"{routed.result.provider} (fallback)"
                 if routed.fallback_used
@@ -357,6 +379,43 @@ class RAGPipeline:
             p_tok = routed.result.prompt_tokens
             c_tok = routed.result.completion_tokens
             t_tok = routed.result.total_tokens
+            for idx, t in enumerate(routed.attempt_timings, start=1):
+                call_logs.append(
+                    {
+                        "metric": "pipeline",
+                        "provider": str(t.get("provider", actual_provider)),
+                        "model": str(t.get("model") or model_used),
+                        "attempt": int(t.get("attempt", idx)),
+                        "status": str(t.get("status", "ok")),
+                        "status_code": t.get("status_code"),
+                        "retry_after": t.get("retry_after"),
+                        "prompt_tokens": int(t.get("prompt_tokens", 0) or 0),
+                        "completion_tokens": int(t.get("completion_tokens", 0) or 0),
+                        "total_tokens": int(t.get("total_tokens", 0) or 0),
+                        "latency_ms": int(t.get("latency_ms", t.get("duration_ms", 0)) or 0),
+                        "raw_output": str(t.get("raw_output", ""))[:2000],
+                        "error": t.get("error"),
+                    }
+                )
+            if not call_logs:
+                call_logs.append(
+                    {
+                        "metric": "pipeline",
+                        "provider": actual_provider,
+                        "model": model_used,
+                        "attempt": 1,
+                        "status": "ok",
+                        "status_code": 200,
+                        "retry_after": None,
+                        "prompt_tokens": p_tok,
+                        "completion_tokens": c_tok,
+                        "total_tokens": t_tok,
+                        "latency_ms": routed.result.latency_ms,
+                        "raw_output": raw_answer[:2000],
+                        "error": None,
+                    }
+                )
+            llm_calls = len(call_logs)
             llm_dur = max(1, int((time.perf_counter() - t_llm) * 1000))
             tracer.add_stage(
                 name="llm_generation",
@@ -366,7 +425,9 @@ class RAGPipeline:
                 inputs={"preferred_provider": config.llm_provider, "model": config.model},
                 outputs={
                     "provider": provider_label,
-                    "attempts": routed.attempts,
+                    "actual_provider": actual_provider,
+                    "actual_model": model_used,
+                    "attempts": llm_calls,
                     "fallback_used": fallback_used,
                     "fallback_reason": fallback_reason,
                     "attempt_timings": routed.attempt_timings,
@@ -377,6 +438,53 @@ class RAGPipeline:
         except LLMProviderError as exc:
             llm_dur = max(1, int((time.perf_counter() - t_llm) * 1000))
             llm_error = f"{exc.provider} error: {exc.status_code or 'unavailable'}"
+            actual_provider = exc.provider
+            timings = getattr(exc, "attempt_timings", None)
+            if isinstance(timings, list) and timings:
+                for idx, t in enumerate(timings, start=1):
+                    call_logs.append(
+                        {
+                            "metric": "pipeline",
+                            "provider": str(t.get("provider", exc.provider)),
+                            "model": str(t.get("model") or config.model),
+                            "attempt": int(t.get("attempt", idx)),
+                            "status": str(t.get("status", "error")),
+                            "status_code": t.get("status_code"),
+                            "retry_after": t.get("retry_after"),
+                            "prompt_tokens": int(t.get("prompt_tokens", 0) or 0),
+                            "completion_tokens": int(t.get("completion_tokens", 0) or 0),
+                            "total_tokens": int(t.get("total_tokens", 0) or 0),
+                            "latency_ms": int(t.get("latency_ms", t.get("duration_ms", 0)) or 0),
+                            "raw_output": "",
+                            "error": t.get("error"),
+                        }
+                    )
+            else:
+                call_logs.append(
+                    {
+                        "metric": "pipeline",
+                        "provider": exc.provider,
+                        "model": config.model,
+                        "attempt": 1,
+                        "status": "error",
+                        "status_code": exc.status_code,
+                        "retry_after": exc.retry_after,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "latency_ms": llm_dur,
+                        "raw_output": "",
+                        "error": exc.raw_message or str(exc),
+                    }
+                )
+            llm_calls = len(call_logs)
+            llm_error_detail = {
+                "metric": "pipeline",
+                "provider": exc.provider,
+                "status_code": exc.status_code,
+                "retry_after": exc.retry_after,
+                "raw_message": exc.raw_message or str(exc),
+            }
             raw_answer = (
                 "The language model provider is temporarily unavailable. "
                 "Please retry shortly or check your provider settings."
@@ -397,13 +505,15 @@ class RAGPipeline:
         cit_out = apply_citations_and_pii(
             raw_answer=raw_answer,
             chunks=masked_chunks,
-            pii_mode=effective_pii_mode,  # type: ignore[arg-type]
+            pii_mode=effective_pii_mode,
             pii_entities=config.pii_entities,
             allow_list=pii_allowlist,
         )
         final_answer = cit_out.answer
         for k, v in cit_out.pii_result.entity_counts.items():
             chunk_entity_counts[k] = chunk_entity_counts.get(k, 0) + v
+        for det in cit_out.pii_result.detections:
+            pii_detections.append({**det, "source": "answer"})
 
         # Output canary / leak guard
         leaked_canary = CANARY_TOKEN in final_answer
@@ -467,6 +577,7 @@ class RAGPipeline:
                     "fallback_used": fallback_used,
                     "fallback_reason": fallback_reason,
                     "pii_entity_counts": chunk_entity_counts,
+                    "pii_detections": pii_detections,
                     "redacted_prompt": redacted_prompt,
                     "config_snapshot": config.model_dump(),
                     "stages": [s.to_dict() for s in tracer.stages],
@@ -494,6 +605,10 @@ class RAGPipeline:
             blocked=bool(effective_output_guard and leaked_canary),
             error=llm_error,
             llm_calls=llm_calls,
+            llm_error_detail=llm_error_detail,
+            actual_provider=actual_provider,
+            call_logs=call_logs,
+            pii_detections=pii_detections,
         )
 
     async def run_stream(
@@ -511,6 +626,7 @@ class RAGPipeline:
         interactive: bool = True,
     ) -> AsyncIterator[dict[str, Any]]:
         """Streams RAG response tokens as SSE-friendly dicts, then yields a final 'done' event."""
+        config = resolve_pipeline_config(config, self.settings)
         tracer = PipelineTracer()
         user_settings = await self._load_user_settings(user_ctx.id)
 
@@ -556,19 +672,31 @@ class RAGPipeline:
             outputs={"pipeline_version": pipeline_version},
         )
 
-        pii_allowlist = list(config.pii_allowlist)
-        if project_name:
-            pii_allowlist.append(project_name)
+        project_chunks = await self.doc_repo.list_project_chunks(user_ctx.id, project_id)
+        pii_allowlist = build_runtime_pii_allowlist(
+            project_chunks, extra_terms=list(config.pii_allowlist)
+        )
         pii_res = process_pii(
             question,
-            mode=effective_pii_mode,  # type: ignore[arg-type]
+            mode=effective_pii_mode,
             entities=config.pii_entities,
             allow_list=pii_allowlist,
         )
         trace_question_redacted = (
-            pii_res.text if effective_pii_mode == "mask" else process_pii(question, mode="mask").text
+            pii_res.text
+            if effective_pii_mode == "mask"
+            else process_pii(
+                question,
+                mode="mask",
+                entities=config.pii_entities,
+                allow_list=pii_allowlist,
+            ).text
         )
-        input_safety = check_input_safety(question, enabled=effective_output_guard)
+        input_safety = (
+            check_input_safety(question)
+            if effective_output_guard
+            else InputCheckResult(blocked=False)
+        )
 
         if input_safety.blocked:
             answer = "Request blocked by input safety guardrail (possible prompt injection or secret extraction attempt)."
@@ -592,7 +720,7 @@ class RAGPipeline:
                         "prompt_tokens": 0,
                         "completion_tokens": 0,
                         "total_tokens": 0,
-                        "stages": tracer.stages,
+                        "stages": [s.to_dict() for s in tracer.stages],
                         "chunks": [],
                         "error": input_safety.matched_rule,
                         "created_at": datetime.now(UTC),
@@ -625,11 +753,13 @@ class RAGPipeline:
             embedder=active_embedder,
             query_vector=query_vector,
         )
+        if chunks:
+            pii_allowlist = build_runtime_pii_allowlist(chunks, extra_terms=pii_allowlist)
         masked_chunks: list[RetrievedChunk] = []
         for ch in chunks:
             ch_pii = process_pii(
                 ch.content,
-                mode=effective_pii_mode,  # type: ignore[arg-type]
+                mode=effective_pii_mode,
                 entities=config.pii_entities,
                 allow_list=pii_allowlist,
             )
@@ -653,7 +783,7 @@ class RAGPipeline:
 
         llm_start = tracer.now_ms()
         raw_parts: list[str] = []
-        provider_label = config.llm_provider
+        provider_label: str = config.llm_provider
         model_used = config.model
         fallback_used = False
         fallback_reason: str | None = None
@@ -691,9 +821,9 @@ class RAGPipeline:
             raw_answer = "Response blocked by output safety guardrail (canary/system-prompt leak detected)."
 
         cit_out = apply_citations_and_pii(
-            raw_answer,
+            raw_answer=raw_answer,
             chunks=masked_chunks,
-            pii_mode=effective_pii_mode,  # type: ignore[arg-type]
+            pii_mode=effective_pii_mode,
             pii_entities=config.pii_entities,
             allow_list=pii_allowlist,
         )

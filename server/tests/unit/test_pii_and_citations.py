@@ -28,6 +28,142 @@ def test_pii_allowlist_preserves_ai_rag_and_custom_terms() -> None:
     assert res.total_entities == 0
 
 
+def test_pii_allowlist_preserves_hinglish_tech_stack() -> None:
+    text = "PayNudge ka tech stack Python, FastAPI, LangGraph hai."
+    res = process_pii(
+        text,
+        mode="mask",
+        entities=[*DEFAULT_PII_ENTITIES, "PERSON", "LOCATION"],
+        allow_list=["PayNudge"],
+    )
+    assert res.text == text
+    assert res.total_entities == 0
+
+
+def test_person_and_location_require_score_threshold_at_least_0_8() -> None:
+    from app.guardrails.pii import _filter_results
+    from presidio_analyzer import RecognizerResult
+
+    text = "Sri Eshwar built PolicyDesk."
+    low_ner = RecognizerResult(entity_type="PERSON", start=0, end=10, score=0.75)
+    high_ner = RecognizerResult(entity_type="PERSON", start=0, end=10, score=0.85)
+    # Even if caller passes min_score=0.5, NER entities require >= 0.8
+    kept = _filter_results(text, [low_ner, high_ner], set(), min_score=0.5)
+    assert kept == [high_ner]
+
+
+def test_extract_project_pii_allowlist_collects_terms_filenames_and_headings() -> None:
+    from app.guardrails.pii import build_runtime_pii_allowlist, extract_project_pii_allowlist
+
+    chunks = [
+        {
+            "filename": "PolicyDesk-Overview.md",
+            "content": "# PayNudge Architecture\nBuilt at Sri Eshwar using Python, FastAPI, and LangGraph.",
+        }
+    ]
+    extracted = extract_project_pii_allowlist(chunks)
+    lowered = {t.lower() for t in extracted}
+    assert "paynudge" in lowered
+    assert "policydesk" in lowered
+    assert "sri eshwar" in lowered
+
+    runtime = build_runtime_pii_allowlist(chunks)
+    runtime_low = {t.lower() for t in runtime}
+    assert "rag" in runtime_low
+    assert "paynudge" in runtime_low
+
+
+async def test_pipeline_project_named_testt_does_not_mask_paynudge_hinglish_answer() -> None:
+    from app.api.deps import UserContext
+    from app.rag.llm.base import BaseLLMClient, LLMMessage, LLMResult
+    from app.rag.llm.router import LLMRouter
+    from app.rag.pipeline import RAGPipeline
+    from app.rag.retriever import RetrievedChunk
+
+    from tests.unit.test_evaluation_reliability import FakeDB, _make_settings
+
+    db = FakeDB()
+    settings = _make_settings(offline_mode=True)
+    user = UserContext(id="u1", name="Test", email="test@example.com")
+    proj = await db["projects"].insert_one({"owner_id": "u1", "name": "Testt"})
+    pid = str(proj.inserted_id)
+
+    await db["document_chunks"].insert_one(
+        {
+            "owner_id": "u1",
+            "project_id": pid,
+            "document_id": "d1",
+            "chunk_index": 0,
+            "filename": "paynudge-stack.md",
+            "content": "# PayNudge\nPayNudge uses Python, FastAPI, and LangGraph.",
+        }
+    )
+
+    class _MockEmbedder:
+        model_name = "mock-emb"
+
+        async def embed_query(self, text: str) -> list[float]:
+            return [0.1] * 8
+
+    class _FixedLLM(BaseLLMClient):
+        provider_name = "groq"
+
+        async def generate(
+            self,
+            messages: list[LLMMessage],
+            *,
+            model: str,
+            temperature: float,
+            top_p: float,
+            max_tokens: int,
+            json_mode: bool = False,
+        ) -> LLMResult:
+            return LLMResult(
+                content="PayNudge ka tech stack Python, FastAPI, LangGraph hai.",
+                provider="groq",
+                model=model,
+                prompt_tokens=20,
+                completion_tokens=15,
+                total_tokens=35,
+                latency_ms=5,
+            )
+
+    pipeline = RAGPipeline(db, settings)  # type: ignore[arg-type]
+
+    async def fake_retrieve(**kwargs: object) -> list[RetrievedChunk]:
+        return [
+            RetrievedChunk(
+                chunk_id="c1",
+                document_id="d1",
+                filename="paynudge-stack.md",
+                page=None,
+                content="# PayNudge\nPayNudge uses Python, FastAPI, and LangGraph.",
+                dense_rank=1,
+                bm25_rank=1,
+                fused_score=0.9,
+                chunk_index=0,
+            )
+        ]
+
+    pipeline.retriever.retrieve = fake_retrieve  # type: ignore[method-assign]
+    cfg = PipelineConfig(
+        pii_mode="mask",
+        pii_entities=[*DEFAULT_PII_ENTITIES, "PERSON", "LOCATION"],
+    )
+    res = await pipeline.run(
+        config=cfg,
+        pipeline_version=1,
+        project_id=pid,
+        project_name="Testt",
+        question="PayNudge ka tech stack kya hai?",
+        user_ctx=user,
+        embedder=_MockEmbedder(),  # type: ignore[arg-type]
+        llm_router=LLMRouter(primary=_FixedLLM(), max_retries=0),
+        save_trace=False,
+    )
+    assert res.answer == "PayNudge ka tech stack Python, FastAPI, LangGraph hai."
+
+
 def test_pii_masks_real_email_and_phone() -> None:
     text = "Reach me at alice.smith@example.com or 415-555-0199."
     res = process_pii(text, mode="mask")

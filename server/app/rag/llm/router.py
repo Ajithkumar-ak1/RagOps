@@ -8,10 +8,13 @@ from typing import Any
 
 from app.core.config import Settings
 from app.core.exceptions import BadRequestError
+from app.core.logging import get_logger
 from app.rag.llm.base import BaseLLMClient, LLMMessage, LLMProviderError, LLMResult
 from app.rag.llm.gemini_client import GeminiLLMClient
 from app.rag.llm.groq_client import GroqLLMClient
 from app.rag.llm.rate_limiter import ProviderTokenBucketLimiter, get_shared_rate_limiter
+
+logger = get_logger(__name__)
 
 _CHUNK_BLOCK_RE = re.compile(r"\[([a-f0-9]{24}|[a-zA-Z0-9_-]+)\]\s*\(source:\s*([^)]+)\)\s*\n(.+?)(?=\n\[|\n</retrieved_context>)", re.DOTALL)
 
@@ -87,6 +90,15 @@ class LLMRouter:
         self.rate_limiter = rate_limiter
         self.on_retry = on_retry
 
+    @staticmethod
+    def _resolve_client_model(client: BaseLLMClient, requested_model: str) -> str:
+        default_model = getattr(client, "default_model", "") or requested_model
+        if client.provider_name == "groq":
+            return default_model if (not requested_model or requested_model.startswith("gemini")) else requested_model
+        if client.provider_name == "gemini":
+            return requested_model if requested_model.startswith("gemini") else default_model
+        return requested_model
+
     async def generate(
         self,
         messages: list[LLMMessage],
@@ -101,6 +113,7 @@ class LLMRouter:
         attempts = 0
         last_error: LLMProviderError | None = None
         attempt_timings: list[dict[str, Any]] = []
+        primary_model = self._resolve_client_model(self.primary, model)
 
         if simulate_primary_failure:
             attempts = 1
@@ -114,8 +127,16 @@ class LLMRouter:
                 {
                     "attempt": 1,
                     "provider": self.primary.provider_name,
+                    "model": primary_model,
                     "duration_ms": 1,
+                    "latency_ms": 1,
                     "status": "error",
+                    "status_code": 429,
+                    "retry_after": None,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "raw_output": "",
                     "error": str(last_error),
                 }
             )
@@ -168,9 +189,17 @@ class LLMRouter:
                     attempt_timings.append(
                         {
                             "attempt": attempts,
-                            "provider": self.primary.provider_name,
+                            "provider": res.provider or self.primary.provider_name,
+                            "model": res.model or primary_model,
                             "duration_ms": dur_ms,
+                            "latency_ms": res.latency_ms or dur_ms,
                             "status": "ok",
+                            "status_code": 200,
+                            "retry_after": None,
+                            "prompt_tokens": res.prompt_tokens,
+                            "completion_tokens": res.completion_tokens,
+                            "total_tokens": res.total_tokens,
+                            "raw_output": res.content[:2000],
                             "error": None,
                         }
                     )
@@ -193,8 +222,16 @@ class LLMRouter:
                         {
                             "attempt": attempts,
                             "provider": self.primary.provider_name,
+                            "model": primary_model,
                             "duration_ms": dur_ms,
+                            "latency_ms": dur_ms,
                             "status": "error",
+                            "status_code": 504,
+                            "retry_after": None,
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "raw_output": "",
                             "error": str(last_error),
                         }
                     )
@@ -204,9 +241,17 @@ class LLMRouter:
                     attempt_timings.append(
                         {
                             "attempt": attempts,
-                            "provider": self.primary.provider_name,
+                            "provider": exc.provider or self.primary.provider_name,
+                            "model": primary_model,
                             "duration_ms": dur_ms,
+                            "latency_ms": dur_ms,
                             "status": "error",
+                            "status_code": exc.status_code,
+                            "retry_after": exc.retry_after,
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "raw_output": "",
                             "error": str(exc),
                         }
                     )
@@ -244,10 +289,21 @@ class LLMRouter:
                     await asyncio.sleep(delay)
 
         if last_error is not None and not last_error.is_transient and last_error.status_code != 404:
+            last_error.attempt_timings = list(attempt_timings)
             raise last_error
 
         if self.fallback is not None:
             reason = str(last_error) if last_error else "Primary provider failed"
+            fallback_model = self._resolve_client_model(self.fallback, model)
+            logger.warning(
+                "LLM primary failed; falling back",
+                extra={
+                    "primary": self.primary.provider_name,
+                    "fallback": self.fallback.provider_name,
+                    "model": model,
+                    "reason": reason,
+                },
+            )
             t_fb = time.perf_counter()
             fb_kwargs: dict[str, Any] = {
                 "model": model,
@@ -257,14 +313,75 @@ class LLMRouter:
             }
             if json_mode and "json_mode" in getattr(self.fallback.generate, "__code__", type("", (), {"co_varnames": ()})()).co_varnames:
                 fb_kwargs["json_mode"] = True
-            fb_res = await self.fallback.generate(messages, **fb_kwargs)
+            try:
+                fb_coro = self.fallback.generate(messages, **fb_kwargs)
+                if self.request_timeout_seconds is not None:
+                    fb_res = await asyncio.wait_for(fb_coro, timeout=self.request_timeout_seconds)
+                else:
+                    fb_res = await fb_coro
+            except TimeoutError:
+                fb_dur_ms = max(1, int((time.perf_counter() - t_fb) * 1000))
+                fb_err = LLMProviderError(
+                    f"{self.fallback.provider_name} timed out after {self.request_timeout_seconds}s",
+                    provider=self.fallback.provider_name,
+                    status_code=504,
+                    is_transient=True,
+                )
+                attempt_timings.append(
+                    {
+                        "attempt": attempts + 1,
+                        "provider": self.fallback.provider_name,
+                        "model": fallback_model,
+                        "duration_ms": fb_dur_ms,
+                        "latency_ms": fb_dur_ms,
+                        "status": "error",
+                        "status_code": 504,
+                        "retry_after": None,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "raw_output": "",
+                        "error": str(fb_err),
+                    }
+                )
+                fb_err.attempt_timings = list(attempt_timings)
+                raise fb_err from None
+            except LLMProviderError as exc:
+                fb_dur_ms = max(1, int((time.perf_counter() - t_fb) * 1000))
+                attempt_timings.append(
+                    {
+                        "attempt": attempts + 1,
+                        "provider": exc.provider or self.fallback.provider_name,
+                        "model": fallback_model,
+                        "duration_ms": fb_dur_ms,
+                        "latency_ms": fb_dur_ms,
+                        "status": "error",
+                        "status_code": exc.status_code,
+                        "retry_after": exc.retry_after,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "raw_output": "",
+                        "error": str(exc),
+                    }
+                )
+                exc.attempt_timings = list(attempt_timings)
+                raise
             fb_dur_ms = max(1, int((time.perf_counter() - t_fb) * 1000))
             attempt_timings.append(
                 {
                     "attempt": attempts + 1,
-                    "provider": self.fallback.provider_name,
+                    "provider": fb_res.provider or self.fallback.provider_name,
+                    "model": fb_res.model or fallback_model,
                     "duration_ms": fb_dur_ms,
+                    "latency_ms": fb_res.latency_ms or fb_dur_ms,
                     "status": "ok",
+                    "status_code": 200,
+                    "retry_after": None,
+                    "prompt_tokens": fb_res.prompt_tokens,
+                    "completion_tokens": fb_res.completion_tokens,
+                    "total_tokens": fb_res.total_tokens,
+                    "raw_output": fb_res.content[:2000],
                     "error": None,
                 }
             )
@@ -277,6 +394,7 @@ class LLMRouter:
             )
 
         if last_error is not None:
+            last_error.attempt_timings = list(attempt_timings)
             raise last_error
         raise LLMProviderError("No LLM provider available", provider="none", is_transient=False)
 

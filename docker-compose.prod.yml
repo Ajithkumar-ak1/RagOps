@@ -1,0 +1,58 @@
+services:
+  mongodb:
+    image: mongodb/mongodb-atlas-local:latest
+    container_name: ragops-prod-mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_prod_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: ragops-prod-server
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./.env.prod
+    environment:
+      ENV: production
+      MONGODB_URI: mongodb://mongodb:27017/?directConnection=true
+      MONGODB_DB_NAME: ragops_prod
+      COOKIE_SECURE: "true"
+      CORS_ORIGINS: '["http://localhost:3000"]'
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    depends_on:
+      mongodb:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./client
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: /api/v1
+        BACKEND_API_URL: http://server:8000
+    container_name: ragops-prod-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: /api/v1
+      BACKEND_API_URL: http://server:8000
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  mongodb_prod_data:

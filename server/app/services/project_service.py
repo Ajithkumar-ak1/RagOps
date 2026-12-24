@@ -4,11 +4,12 @@ from typing import Any
 
 from app.core.config import Settings
 from app.core.exceptions import NotFoundError
+from app.db import gridfs as gridfs_storage
 from app.rag.bm25_index import bm25_manager
 from app.repositories.document_repo import DocumentRepository
 from app.repositories.project_repo import ProjectRepository
 from app.schemas.common import PaginatedResponse
-from app.schemas.pipeline import PipelineConfig, PipelineVersionResponse
+from app.schemas.pipeline import PipelineConfig, PipelineVersionResponse, resolve_pipeline_config
 from app.schemas.project import ProjectResponse
 
 
@@ -30,7 +31,9 @@ class ProjectService:
         owner_id = proj["owner_id"]
         if pipe is None:
             pipe = await self.project_repo.get_current_pipeline(owner_id, pid)
-        cfg = PipelineConfig(**(pipe["config"] if pipe else {}))
+        cfg = resolve_pipeline_config(
+            PipelineConfig(**(pipe["config"] if pipe else {})), self.settings
+        )
         total_docs, ready_docs, processing_docs = await self.project_repo.get_doc_counts(
             owner_id, pid
         )
@@ -47,7 +50,9 @@ class ProjectService:
         )
 
     async def create_project(self, owner_id: str, name: str) -> ProjectResponse:
-        proj, pipe = await self.project_repo.create(owner_id, name)
+        proj, pipe = await self.project_repo.create(
+            owner_id, name, default_model=self.settings.groq_model
+        )
         return await self._to_response(proj, pipe)
 
     async def list_projects(
@@ -74,13 +79,18 @@ class ProjectService:
         return await self._to_response(proj)
 
     async def delete_project(self, owner_id: str, project_id: str) -> None:
-        stored_names = await self.project_repo.delete_with_cascade(owner_id, project_id)
-        if stored_names is None:
+        file_refs = await self.project_repo.delete_with_cascade(owner_id, project_id)
+        if file_refs is None:
             raise NotFoundError("Project not found")
         upload_dir = Path(self.settings.upload_dir)
-        for stored_name in stored_names:
-            file_path = upload_dir / stored_name
-            await asyncio.to_thread(file_path.unlink, True)
+        for ref in file_refs:
+            if ref.get("gridfs_id"):
+                await gridfs_storage.delete_file(
+                    self.project_repo.db, ref["gridfs_id"]
+                )
+            if ref.get("stored_name"):
+                file_path = upload_dir / ref["stored_name"]
+                await asyncio.to_thread(file_path.unlink, True)
         bm25_manager.invalidate(project_id)
 
     async def get_pipeline(self, owner_id: str, project_id: str) -> PipelineVersionResponse:
@@ -94,7 +104,7 @@ class ProjectService:
             id=str(pipe["_id"]),
             project_id=project_id,
             version=int(pipe["version"]),
-            config=PipelineConfig(**pipe["config"]),
+            config=resolve_pipeline_config(PipelineConfig(**pipe["config"]), self.settings),
             created_at=pipe["created_at"],
         )
 

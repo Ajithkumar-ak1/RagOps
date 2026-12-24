@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -29,11 +30,14 @@ class LLMProviderError(Exception):
         status_code: int | None = None,
         is_transient: bool = False,
         retry_after: float | None = None,
+        raw_message: str | None = None,
     ) -> None:
         self.provider = provider
         self.status_code = status_code
         self.is_transient = is_transient
         self.retry_after = retry_after
+        self.raw_message = raw_message or message
+        self.attempt_timings: list[dict[str, Any]] = []
         super().__init__(message)
 
 

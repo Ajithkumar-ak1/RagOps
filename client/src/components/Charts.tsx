@@ -60,23 +60,59 @@ export function LineChart({
               strokeLinejoin="round"
             />
             {s.vals.map((v, i) => (
-              <circle key={i} cx={px(i, s.vals.length)} cy={py(v)} r="3.4" fill={s.color} />
+              <circle key={i} cx={px(i, s.vals.length)} cy={py(v)} r="3.4" fill={s.color}>
+                <title>{`${labels[i] ?? ""}: ${s.name} ${Math.round(v * 100)}%`}</title>
+              </circle>
             ))}
           </g>
         );
       })}
-      {labels.map((l, i) => (
-        <text
-          key={i}
-          x={px(i, labels.length)}
-          y={h - 24}
-          fontSize="11"
-          fill="var(--mut)"
-          textAnchor={i === 0 ? "start" : i === labels.length - 1 ? "end" : "middle"}
-        >
-          {l.length > 16 ? `${l.slice(0, 15)}…` : l}
-        </text>
-      ))}
+      {(() => {
+        const n = labels.length;
+        if (n === 0) return null;
+        if (n === 1) {
+          const l = labels[0];
+          return (
+            <text x={px(0, 1)} y={h - 24} fontSize="11" fill="var(--mut)" textAnchor="start">
+              {l.length > 13 ? `${l.slice(0, 12)}…` : l}
+            </text>
+          );
+        }
+        const minGap = 96;
+        const lastX = px(n - 1, n);
+        const maxLabels = Math.max(2, Math.floor(plotW / minGap) + 1);
+        const step = Math.max(1, Math.ceil((n - 1) / (maxLabels - 1)));
+        const shownIndices: number[] = [0];
+        let lastPlacedX = px(0, n);
+        for (let i = step; i < n - 1; i += step) {
+          const x = px(i, n);
+          if (x - lastPlacedX >= minGap && lastX - x >= minGap) {
+            shownIndices.push(i);
+            lastPlacedX = x;
+          }
+        }
+        if (lastX - lastPlacedX >= minGap * 0.65) {
+          shownIndices.push(n - 1);
+        }
+        return shownIndices.map((i) => {
+          const l = labels[i];
+          const isFirst = i === 0;
+          const isLast = i === n - 1;
+          return (
+            <text
+              key={i}
+              x={px(i, n)}
+              y={h - 24}
+              fontSize="11"
+              fill="var(--mut)"
+              textAnchor={isFirst ? "start" : isLast ? "end" : "middle"}
+            >
+              <title>{l}</title>
+              {l.length > 13 ? `${l.slice(0, 12)}…` : l}
+            </text>
+          );
+        });
+      })()}
       {series.map((s, j) => (
         <g key={s.name} transform={`translate(${left + j * 120},${h - 6})`}>
           <rect width="10" height="10" y="-9" rx="3" fill={s.color} />
@@ -141,7 +177,11 @@ export function Bars({
             fill="var(--mut)"
             textAnchor="middle"
           >
-            {n.length > 16 ? `${n.slice(0, 15)}…` : n}
+            <title>{n}</title>
+            {(() => {
+              const maxChars = Math.min(16, Math.max(6, Math.floor((gw - 8) / 6.5)));
+              return n.length > maxChars ? `${n.slice(0, maxChars - 1)}…` : n;
+            })()}
           </text>
         </g>
       ))}

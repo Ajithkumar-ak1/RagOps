@@ -24,8 +24,7 @@ type EditDraft = {
 };
 
 export default function Page() {
-  const { s, activeProjectId, proj, addProject, renameProject, setCfg, delProject } = useApp();
-  const activeProj = proj(activeProjectId);
+  const { s, addProject, renameProject, setCfg, delProject } = useApp();
   const r = useRouter();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -102,7 +101,6 @@ export default function Page() {
   return (
     <>
       <PageHead
-        project={activeProj?.name || "None"}
         title="Projects"
         sub="Manage RAG projects, documents and pipelines."
         action={

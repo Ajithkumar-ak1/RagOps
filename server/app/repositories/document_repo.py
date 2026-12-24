@@ -26,6 +26,7 @@ class DocumentRepository:
         stored_name: str,
         file_type: str,
         size: int,
+        gridfs_id: str | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(UTC)
         doc: dict[str, Any] = {
@@ -33,6 +34,7 @@ class DocumentRepository:
             "project_id": project_id,
             "filename": filename,
             "stored_name": stored_name,
+            "gridfs_id": gridfs_id,
             "file_type": file_type,
             "size": size,
             "status": "queued",

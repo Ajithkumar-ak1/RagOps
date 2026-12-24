@@ -142,6 +142,7 @@ async def run_evaluation(
         sample_size=body.sample_size,
         categories=body.categories,
         metrics=list(body.metrics) if body.metrics else None,
+        include_rule_faithfulness=body.include_rule_faithfulness,
     )
     background_tasks.add_task(
         svc.execute_evaluation_job,
@@ -176,6 +177,34 @@ async def resume_evaluation(
         project_id=ev.project_id,
         evaluation_id=ev.id,
         test_cases=remaining,
+        job_id=job_id,
+        embedder=embedder,
+        resume=True,
+    )
+    return EvaluationRunAccepted(evaluation=ev, job_id=job_id)
+
+
+@router.post(
+    "/evaluations/{evaluation_id}/retry-incomplete",
+    response_model=EvaluationRunAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def retry_incomplete_evaluation(
+    evaluation_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: UserContext = Depends(get_current_user),
+    db: AsyncDatabase[Any] = Depends(get_database),
+    settings: Settings = Depends(get_app_settings),
+    embedder: EmbeddingProvider = Depends(get_embedding_provider),
+) -> EvaluationRunAccepted:
+    svc = EvaluationService(db, settings)
+    ev, job_id, to_retry = await svc.prepare_retry_incomplete(current_user.id, evaluation_id)
+    background_tasks.add_task(
+        svc.execute_evaluation_job,
+        user_ctx=current_user,
+        project_id=ev.project_id,
+        evaluation_id=ev.id,
+        test_cases=to_retry,
         job_id=job_id,
         embedder=embedder,
         resume=True,

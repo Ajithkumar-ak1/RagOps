@@ -1,4 +1,5 @@
 import hashlib
+import io
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +18,9 @@ def compute_chunking_hash(strategy: str, chunk_size: int, chunk_overlap: int) ->
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def extract_text_from_file(path: Path, file_type: str) -> list[tuple[str, dict[str, Any]]]:
+def extract_text_from_bytes(raw: bytes, file_type: str) -> list[tuple[str, dict[str, Any]]]:
     if file_type == "pdf":
-        reader = PdfReader(str(path))
+        reader = PdfReader(io.BytesIO(raw))
         if len(reader.pages) > MAX_PDF_PAGES:
             raise BadRequestError(
                 f"PDF exceeds maximum supported page count ({MAX_PDF_PAGES})",
@@ -39,10 +40,14 @@ def extract_text_from_file(path: Path, file_type: str) -> list[tuple[str, dict[s
                 pages.append((text, {"page": idx + 1}))
         return pages
 
-    content = path.read_text(encoding="utf-8", errors="replace").strip()
+    content = raw.decode("utf-8", errors="replace").strip()
     if not content:
         return []
     return [(content, {})]
+
+
+def extract_text_from_file(path: Path, file_type: str) -> list[tuple[str, dict[str, Any]]]:
+    return extract_text_from_bytes(path.read_bytes(), file_type)
 
 
 def chunk_pages(

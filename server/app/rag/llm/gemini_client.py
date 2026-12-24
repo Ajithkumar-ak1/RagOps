@@ -43,7 +43,7 @@ class GeminiLLMClient(BaseLLMClient):
             resp = await self.client.aio.models.generate_content(
                 model=chosen_model,
                 contents=prompt_text,
-                config=types.GenerateContentConfig(**cfg_kwargs),  # type: ignore[arg-type]
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
         except Exception as exc:
             msg = str(exc).lower()
@@ -59,12 +59,14 @@ class GeminiLLMClient(BaseLLMClient):
                 m = re.search(r"retry\s+in\s+([0-9]+(?:\.[0-9]+)?)s", msg)
                 if m:
                     retry_after = float(m.group(1))
+            raw_msg = str(exc)
             raise LLMProviderError(
-                f"Gemini error: {type(exc).__name__}",
+                f"Gemini error: {type(exc).__name__}: {raw_msg[:300]}",
                 provider="gemini",
                 status_code=status_code,
                 is_transient=transient,
                 retry_after=retry_after,
+                raw_message=raw_msg,
             ) from exc
 
         elapsed_ms = max(1, int((time.perf_counter() - start) * 1000))

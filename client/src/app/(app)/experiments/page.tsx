@@ -159,6 +159,9 @@ export default function Page() {
                   {e.status === "running" || e.status === "queued" ? (
                     <td colSpan={4}>
                       <Running />
+                      <div className="cap" style={{ marginTop: 4 }}>
+                        {e.currentStep || (e.status === "queued" ? "Queued…" : "Starting…")}
+                      </div>
                     </td>
                   ) : e.status === "failed" ? (
                     <>
@@ -303,6 +306,11 @@ export default function Page() {
                   <strong>Status:</strong>{" "}
                   <Badge tone={statusTone(detailExp.status)}>{statusLabel(detailExp.status)}</Badge>
                 </div>
+                {(detailExp.status === "running" || detailExp.status === "queued") && detailExp.currentStep && (
+                  <div className="cap">
+                    <strong>Current step:</strong> {detailExp.currentStep}
+                  </div>
+                )}
                 {detailExp.status === "failed" && detailExp.error && (
                   <div className="bad cap">
                     <strong>Error:</strong> {detailExp.error}

@@ -66,6 +66,16 @@ class TraceSummaryResponse(BaseModel):
     created_at: datetime
 
 
+class PIIDetectionSchema(BaseModel):
+    source: str = ""
+    entity_type: str
+    start: int
+    end: int
+    score: float
+    recognizer_name: str = ""
+    masked_text: str = ""
+
+
 class TraceDetailResponse(TraceSummaryResponse):
     answer: str
     citations: list[CitationSchema]
@@ -73,6 +83,7 @@ class TraceDetailResponse(TraceSummaryResponse):
     completion_tokens: int
     fallback_reason: str | None = None
     pii_entity_counts: dict[str, int] = Field(default_factory=dict)
+    pii_detections: list[PIIDetectionSchema] = Field(default_factory=list)
     redacted_prompt: str
     config_snapshot: dict[str, Any] | None = None
     stages: list[TraceStageSchema]

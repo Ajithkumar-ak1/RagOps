@@ -3,10 +3,12 @@ from pathlib import Path
 from typing import Literal
 
 from cryptography.fernet import Fernet
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _SERVER_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+_DEV_JWT_SECRET = "dev-only-jwt-secret-key-must-be-at-least-32-bytes"
+_DEV_FERNET_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 
 class Settings(BaseSettings):
@@ -33,8 +35,11 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     fernet_key: str
 
-    # CORS
+    # CORS & Proxy
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    trusted_proxies: list[str] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    )
 
     # Uploads
     upload_dir: str = "./data/uploads"
@@ -88,6 +93,21 @@ class Settings(BaseSettings):
         if "*" in v:
             raise ValueError("CORS_ORIGINS must not contain '*'")
         return v
+
+    @model_validator(mode="after")
+    def validate_production_settings(self) -> "Settings":
+        if self.env == "production":
+            if "mongodb_uri" not in self.model_fields_set or not self.mongodb_uri.strip():
+                raise ValueError("MONGODB_URI must be explicitly set in production")
+            if self.jwt_secret == _DEV_JWT_SECRET:
+                raise ValueError("JWT_SECRET must not use the dev default in production")
+            if self.fernet_key == _DEV_FERNET_KEY:
+                raise ValueError("FERNET_KEY must not use the dev default in production")
+            if not self.cookie_secure:
+                raise ValueError("COOKIE_SECURE must be true in production")
+            if not self.cors_origins:
+                raise ValueError("CORS_ORIGINS must not be empty in production")
+        return self
 
 
 @lru_cache

@@ -15,7 +15,7 @@ from app.core.config import Settings
 from app.core.exceptions import BadRequestError
 from app.core.logging import get_logger
 from app.rag.embeddings import EmbeddingProvider, build_embedding_provider
-from app.rag.llm.base import LLMMessage
+from app.rag.llm.base import LLMMessage, LLMProviderError
 from app.rag.llm.rate_limiter import ProviderTokenBucketLimiter, get_shared_rate_limiter
 from app.rag.llm.router import LLMRouter, build_llm_router
 
@@ -74,9 +74,31 @@ class RagasScores:
     is_refusal: bool | None = None
     error: str | None = None
     metric_errors: dict[str, str] = field(default_factory=dict)
+    llm_errors: list[dict[str, Any]] = field(default_factory=list)
     llm_calls: int = 0
     call_logs: list[dict[str, Any]] = field(default_factory=list)
     call_breakdown: dict[str, int] = field(default_factory=dict)
+    judge_models: list[str] = field(default_factory=list)
+    supported_statements: list[str] | None = None
+
+
+def _extract_llm_provider_error(exc: BaseException) -> LLMProviderError | None:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, LLMProviderError):
+            return cur
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
+def _coerce_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in {"true", "1", "yes"}
+    return bool(val)
 
 
 def _hash_metric_key(
@@ -139,7 +161,7 @@ def _offline_heuristic_metric(
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=False))
     norm_a = math.sqrt(sum(a * a for a in vec_a))
     norm_b = math.sqrt(sum(b * b for b in vec_b))
     if norm_a == 0.0 or norm_b == 0.0:
@@ -154,15 +176,75 @@ def _parse_json_object(raw: str) -> dict[str, Any]:
         text = fence.group(1).strip()
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end == -1 or end <= start:
-            raise ValueError("No JSON object found in judge output")
+            raise ValueError("No JSON object found in judge output") from exc
         parsed = json.loads(text[start : end + 1])
     if not isinstance(parsed, dict):
         raise ValueError("Judge output JSON is not an object")
     return parsed
+
+
+def _attempt_timings_to_call_logs(
+    metric_name: str,
+    attempt_timings: list[dict[str, Any]],
+    fallback_model: str,
+) -> list[dict[str, Any]]:
+    logs: list[dict[str, Any]] = []
+    for idx, t in enumerate(attempt_timings, start=1):
+        logs.append(
+            {
+                "metric": metric_name,
+                "provider": str(t.get("provider", "")),
+                "model": str(t.get("model") or fallback_model),
+                "attempt": int(t.get("attempt", idx)),
+                "status": str(t.get("status", "ok")),
+                "status_code": t.get("status_code"),
+                "retry_after": t.get("retry_after"),
+                "prompt_tokens": int(t.get("prompt_tokens", 0) or 0),
+                "completion_tokens": int(t.get("completion_tokens", 0) or 0),
+                "total_tokens": int(t.get("total_tokens", 0) or 0),
+                "latency_ms": int(t.get("latency_ms", t.get("duration_ms", 0)) or 0),
+                "raw_output": str(t.get("raw_output", ""))[:2000],
+                "error": t.get("error"),
+            }
+        )
+    return logs
+
+
+def _extract_supported_statements_from_logs(call_logs: list[dict[str, Any]]) -> list[str] | None:
+    """Extract verdict-supported statements from faithfulness judge call logs when available."""
+    supported: list[str] = []
+    saw_verdict_payload = False
+    for log in call_logs:
+        if log.get("metric") != "faithfulness" or log.get("error"):
+            continue
+        raw = str(log.get("raw_output", "") or "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = _parse_json_object(raw)
+        except ValueError:
+            continue
+        stmts = parsed.get("statements")
+        if not isinstance(stmts, list):
+            continue
+        for item in stmts:
+            if isinstance(item, dict) and "statement" in item and "verdict" in item:
+                saw_verdict_payload = True
+                try:
+                    verdict = int(item.get("verdict", 0))
+                except (TypeError, ValueError):
+                    verdict = 1 if _coerce_bool(item.get("verdict")) else 0
+                if verdict >= 1:
+                    st_text = str(item.get("statement", "")).strip()
+                    if st_text:
+                        supported.append(st_text)
+    if not saw_verdict_payload:
+        return None
+    return supported
 
 
 def _build_ragas_adapters(
@@ -170,13 +252,15 @@ def _build_ragas_adapters(
     judge_model: str,
     embedder: EmbeddingProvider,
     metric_name: str,
+    call_logs_out: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, Any, list[int], list[dict[str, Any]]]:
-    from langchain_core.outputs import Generation, LLMResult as LCLLMResult
+    from langchain_core.outputs import Generation
+    from langchain_core.outputs import LLMResult as LCLLMResult
     from ragas.embeddings import BaseRagasEmbeddings
     from ragas.llms import BaseRagasLLM
 
     call_counter = [0]
-    call_logs: list[dict[str, Any]] = []
+    call_logs: list[dict[str, Any]] = call_logs_out if call_logs_out is not None else []
 
     def _run_sync(coro_factory: Callable[[], Any]) -> Any:
         try:
@@ -197,11 +281,12 @@ def _build_ragas_adapters(
             stop: list[str] | None = None,
             callbacks: Any = None,
         ) -> LCLLMResult:
-            return _run_sync(
+            res: LCLLMResult = _run_sync(
                 lambda: self.agenerate_text(
                     prompt, n=n, temperature=temperature, stop=stop, callbacks=callbacks
                 )
             )
+            return res
 
         async def agenerate_text(
             self,
@@ -223,33 +308,59 @@ def _build_ragas_adapters(
                         top_p=1.0,
                         max_tokens=1024,
                     )
-                    call_counter[0] += res.attempts
-                    call_logs.append(
-                        {
-                            "metric": metric_name,
-                            "model": res.result.model,
-                            "prompt_tokens": res.result.prompt_tokens,
-                            "completion_tokens": res.result.completion_tokens,
-                            "latency_ms": res.result.latency_ms,
-                            "raw_output": res.result.content[:2000],
-                            "error": None,
-                        }
-                    )
+                    if res.attempt_timings:
+                        entries = _attempt_timings_to_call_logs(
+                            metric_name, res.attempt_timings, judge_model
+                        )
+                    else:
+                        entries = [
+                            {
+                                "metric": metric_name,
+                                "provider": res.result.provider,
+                                "model": res.result.model,
+                                "attempt": 1,
+                                "status": "ok",
+                                "status_code": 200,
+                                "retry_after": None,
+                                "prompt_tokens": res.result.prompt_tokens,
+                                "completion_tokens": res.result.completion_tokens,
+                                "total_tokens": res.result.total_tokens,
+                                "latency_ms": res.result.latency_ms,
+                                "raw_output": res.result.content[:2000],
+                                "error": None,
+                            }
+                        ]
+                    call_logs.extend(entries)
+                    call_counter[0] += len(entries)
                     gens.append(Generation(text=res.result.content))
                 except Exception as exc:
                     dur_ms = max(1, int((time.perf_counter() - t0) * 1000))
-                    call_counter[0] += 1
-                    call_logs.append(
-                        {
-                            "metric": metric_name,
-                            "model": judge_model,
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "latency_ms": dur_ms,
-                            "raw_output": "",
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    )
+                    timings = getattr(exc, "attempt_timings", None)
+                    if isinstance(timings, list) and timings:
+                        entries = _attempt_timings_to_call_logs(
+                            metric_name, timings, judge_model
+                        )
+                    else:
+                        llm_err = _extract_llm_provider_error(exc)
+                        entries = [
+                            {
+                                "metric": metric_name,
+                                "provider": llm_err.provider if llm_err else "",
+                                "model": judge_model,
+                                "attempt": 1,
+                                "status": "error",
+                                "status_code": llm_err.status_code if llm_err else None,
+                                "retry_after": llm_err.retry_after if llm_err else None,
+                                "prompt_tokens": 0,
+                                "completion_tokens": 0,
+                                "total_tokens": 0,
+                                "latency_ms": dur_ms,
+                                "raw_output": "",
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        ]
+                    call_logs.extend(entries)
+                    call_counter[0] += len(entries)
                     raise
             return LCLLMResult(generations=[gens])
 
@@ -258,10 +369,12 @@ def _build_ragas_adapters(
 
     class _ProviderRagasEmbeddings(BaseRagasEmbeddings):
         def embed_query(self, text: str) -> list[float]:
-            return _run_sync(lambda: embedder.embed_query(text))
+            res: list[float] = _run_sync(lambda: embedder.embed_query(text))
+            return res
 
         def embed_documents(self, texts: list[str]) -> list[list[float]]:
-            return _run_sync(lambda: embedder.embed_documents(texts))
+            res: list[list[float]] = _run_sync(lambda: embedder.embed_documents(texts))
+            return res
 
         async def aembed_query(self, text: str) -> list[float]:
             return await embedder.embed_query(text)
@@ -312,63 +425,111 @@ class RagasEvaluator:
         embedder: EmbeddingProvider,
         question: str,
         answer: str,
+        call_logs_out: list[dict[str, Any]] | None = None,
     ) -> tuple[float, int, list[dict[str, Any]], bool]:
         """Score answer relevancy with a single JSON-mode call (3 candidate questions + embeddings)."""
         prompt = (
             "Analyze the given question and answer.\n"
+            "The question or answer may be in English, Hinglish, or another non-English/code-mixed language. "
+            "Do NOT treat non-English or code-mixed text as a refusal.\n"
             "1. Set \"is_refusal\" to true ONLY if the answer refuses to answer, says it doesn't know, "
             "or states the information is not in the provided context; otherwise false.\n"
-            "2. Generate 3 concise, natural questions that the answer directly addresses.\n"
+            "2. Generate 3 concise, natural questions in the same language/style as the Original Question "
+            "that the answer directly addresses.\n"
             "Return strict JSON only in this exact shape:\n"
             '{"is_refusal": false, "questions": ["q1", "q2", "q3"]}\n\n'
             f"Original Question: {question}\n"
             f"Answer: {answer}"
         )
-        t0 = time.perf_counter()
-        call_logs: list[dict[str, Any]] = []
-        try:
-            res = await router.generate(
-                [
-                    LLMMessage(role="system", content="You output strict JSON objects only."),
-                    LLMMessage(role="user", content=prompt),
-                ],
-                model=model,
-                temperature=0.0,
-                top_p=1.0,
-                max_tokens=512,
-                json_mode=True,
-            )
-            calls_made = res.attempts
-            call_logs.append(
-                {
-                    "metric": "answer_relevancy",
-                    "model": res.result.model,
-                    "prompt_tokens": res.result.prompt_tokens,
-                    "completion_tokens": res.result.completion_tokens,
-                    "latency_ms": res.result.latency_ms,
-                    "raw_output": res.result.content[:2000],
-                    "error": None,
-                }
-            )
-        except Exception as exc:
-            dur_ms = max(1, int((time.perf_counter() - t0) * 1000))
-            call_logs.append(
-                {
-                    "metric": "answer_relevancy",
-                    "model": model,
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "latency_ms": dur_ms,
-                    "raw_output": "",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
-            raise
+        call_logs: list[dict[str, Any]] = call_logs_out if call_logs_out is not None else []
+        parsed: dict[str, Any] | None = None
+        last_exc: Exception | None = None
 
-        parsed = _parse_json_object(res.result.content)
-        is_refusal = bool(parsed.get("is_refusal", False))
+        for use_json_mode in (True, False):
+            t0 = time.perf_counter()
+            try:
+                res = await router.generate(
+                    [
+                        LLMMessage(role="system", content="You output strict JSON objects only."),
+                        LLMMessage(role="user", content=prompt),
+                    ],
+                    model=model,
+                    temperature=0.0,
+                    top_p=1.0,
+                    max_tokens=512,
+                    json_mode=use_json_mode,
+                )
+                if res.attempt_timings:
+                    call_logs.extend(
+                        _attempt_timings_to_call_logs(
+                            "answer_relevancy", res.attempt_timings, model
+                        )
+                    )
+                else:
+                    call_logs.append(
+                        {
+                            "metric": "answer_relevancy",
+                            "provider": res.result.provider,
+                            "model": res.result.model,
+                            "attempt": 1,
+                            "status": "ok",
+                            "status_code": 200,
+                            "retry_after": None,
+                            "prompt_tokens": res.result.prompt_tokens,
+                            "completion_tokens": res.result.completion_tokens,
+                            "total_tokens": res.result.total_tokens,
+                            "latency_ms": res.result.latency_ms,
+                            "raw_output": res.result.content[:2000],
+                            "error": None,
+                        }
+                    )
+                parsed = _parse_json_object(res.result.content)
+                raw_q = parsed.get("questions")
+                if not isinstance(raw_q, list) or not [str(q).strip() for q in raw_q if str(q).strip()]:
+                    raise ValueError("answer_relevancy JSON missing non-empty 'questions' list")
+                break
+            except LLMProviderError as exc:
+                dur_ms = max(1, int((time.perf_counter() - t0) * 1000))
+                timings = getattr(exc, "attempt_timings", None)
+                if isinstance(timings, list) and timings:
+                    call_logs.extend(
+                        _attempt_timings_to_call_logs("answer_relevancy", timings, model)
+                    )
+                else:
+                    call_logs.append(
+                        {
+                            "metric": "answer_relevancy",
+                            "provider": exc.provider,
+                            "model": model,
+                            "attempt": 1,
+                            "status": "error",
+                            "status_code": exc.status_code,
+                            "retry_after": exc.retry_after,
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                            "total_tokens": 0,
+                            "latency_ms": dur_ms,
+                            "raw_output": "",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                last_exc = exc
+                # Retry without json_mode if provider rejected response_format / json_validate_failed (HTTP 400)
+                if use_json_mode and exc.status_code == 400:
+                    continue
+                raise
+            except ValueError as exc:
+                last_exc = exc
+                if use_json_mode:
+                    continue
+                raise
+
+        if parsed is None:
+            raise last_exc or ValueError("Failed to parse answer_relevancy JSON output")
+
+        is_refusal = _coerce_bool(parsed.get("is_refusal", False))
         if is_refusal:
-            return (0.0, calls_made, call_logs, True)
+            return (0.0, len(call_logs), call_logs, True)
 
         raw_questions = parsed.get("questions")
         if not isinstance(raw_questions, list):
@@ -389,7 +550,7 @@ class RagasEvaluator:
         if not sims:
             raise ValueError("Failed to compute cosine similarity for candidate questions")
         mean_sim = round(sum(sims) / len(sims), 4)
-        return (mean_sim, calls_made, call_logs, False)
+        return (mean_sim, len(call_logs), call_logs, False)
 
     async def score_case(
         self,
@@ -421,6 +582,7 @@ class RagasEvaluator:
         }
         errors: list[str] = []
         metric_errors: dict[str, str] = {}
+        llm_errors: list[dict[str, Any]] = []
         call_logs: list[dict[str, Any]] = []
         call_breakdown: dict[str, int] = {}
         llm_calls = 0
@@ -447,40 +609,62 @@ class RagasEvaluator:
                 )
                 llm_calls += est_calls
                 call_breakdown[metric_name] = call_breakdown.get(metric_name, 0) + est_calls
-                for _ in range(est_calls):
+                for attempt_idx in range(1, est_calls + 1):
                     call_logs.append(
                         {
                             "metric": metric_name,
+                            "provider": judge_provider,
                             "model": judge_model,
+                            "attempt": attempt_idx,
+                            "status": "ok",
+                            "status_code": 200,
+                            "retry_after": None,
                             "prompt_tokens": 40,
                             "completion_tokens": 20,
+                            "total_tokens": 60,
                             "latency_ms": 5,
                             "raw_output": f"{{\"score\": {score_val}}}",
                             "error": None,
                         }
                     )
             else:
+                metric_logs_out: list[dict[str, Any]] = []
                 try:
-                    res = await self._score_single_metric_groq(
-                        metric_name=metric_name,
-                        provider=judge_provider,
-                        model=judge_model,
-                        question=question,
-                        answer=answer,
-                        contexts=contexts,
-                        reference=reference,
-                    )
+                    import inspect
+
+                    sig = inspect.signature(self._score_single_metric_groq)
+                    score_kwargs: dict[str, Any] = {
+                        "metric_name": metric_name,
+                        "provider": judge_provider,
+                        "model": judge_model,
+                        "question": question,
+                        "answer": answer,
+                        "contexts": contexts,
+                        "reference": reference,
+                    }
+                    if "call_logs_out" in sig.parameters:
+                        score_kwargs["call_logs_out"] = metric_logs_out
+                    res = await self._score_single_metric_groq(**score_kwargs)
                     if len(res) == 2:
-                        score_val, calls_made = res  # type: ignore[misc]
+                        score_val, calls_made = res
                         metric_logs: list[dict[str, Any]] = []
                     else:
-                        score_val, calls_made, metric_logs, m_refusal = res  # type: ignore[misc]
+                        score_val, calls_made, metric_logs, m_refusal = res
                         if metric_name == "answer_relevancy":
                             is_refusal = m_refusal
+                    effective_logs = metric_logs or metric_logs_out
+                    if effective_logs:
+                        calls_made = len(effective_logs)
+                        call_logs.extend(effective_logs)
                     llm_calls += calls_made
                     call_breakdown[metric_name] = call_breakdown.get(metric_name, 0) + calls_made
-                    call_logs.extend(metric_logs)
                 except Exception as exc:
+                    if metric_logs_out:
+                        call_logs.extend(metric_logs_out)
+                        llm_calls += len(metric_logs_out)
+                        call_breakdown[metric_name] = (
+                            call_breakdown.get(metric_name, 0) + len(metric_logs_out)
+                        )
                     err_msg = f"{type(exc).__name__}: {exc}"
                     logger.warning(
                         "RAGAS judge failed for metric",
@@ -488,6 +672,17 @@ class RagasEvaluator:
                     )
                     errors.append(f"{metric_name}: {type(exc).__name__}")
                     metric_errors[metric_name] = err_msg
+                    llm_err = _extract_llm_provider_error(exc)
+                    if llm_err is not None:
+                        llm_errors.append(
+                            {
+                                "metric": metric_name,
+                                "provider": llm_err.provider,
+                                "status_code": llm_err.status_code,
+                                "retry_after": llm_err.retry_after,
+                                "raw_message": llm_err.raw_message or str(llm_err),
+                            }
+                        )
                     out[metric_name] = None
                     continue
 
@@ -508,6 +703,11 @@ class RagasEvaluator:
                     upsert=True,
                 )
 
+        judge_models = list(
+            dict.fromkeys(str(log.get("model", "")).strip() for log in call_logs if log.get("model"))
+        )
+        supported_statements = _extract_supported_statements_from_logs(call_logs)
+
         return RagasScores(
             faithfulness=out["faithfulness"],
             answer_relevancy=out["answer_relevancy"],
@@ -516,9 +716,12 @@ class RagasEvaluator:
             is_refusal=is_refusal,
             error="; ".join(errors) if errors else None,
             metric_errors=metric_errors,
-            llm_calls=llm_calls,
+            llm_errors=llm_errors,
+            llm_calls=len(call_logs) if call_logs else llm_calls,
             call_logs=call_logs,
             call_breakdown=call_breakdown,
+            judge_models=judge_models,
+            supported_statements=supported_statements,
         )
 
     async def _score_single_metric_groq(
@@ -531,6 +734,7 @@ class RagasEvaluator:
         reference: str | None,
         provider: str = "groq",
         model: str = "llama-3.1-8b-instant",
+        call_logs_out: list[dict[str, Any]] | None = None,
     ) -> tuple[float, int, list[dict[str, Any]], bool]:
         async with self.semaphore:
             router = build_llm_router(
@@ -552,6 +756,7 @@ class RagasEvaluator:
                     embedder=embedder,
                     question=question,
                     answer=answer,
+                    call_logs_out=call_logs_out,
                 )
 
             from ragas import EvaluationDataset, RunConfig, SingleTurnSample, aevaluate
@@ -562,7 +767,7 @@ class RagasEvaluator:
             )
 
             ragas_llm, ragas_emb, call_counter, call_logs = _build_ragas_adapters(
-                router, model, embedder, metric_name
+                router, model, embedder, metric_name, call_logs_out=call_logs_out
             )
             metric_map = {
                 "faithfulness": Faithfulness(llm=ragas_llm),

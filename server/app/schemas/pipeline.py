@@ -1,9 +1,12 @@
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.common import StrictBaseModel
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
 
 ChunkStrategy = Literal["fixed", "recursive", "sentence"]
 RetrievalMode = Literal["dense", "bm25", "hybrid"]
@@ -69,3 +72,16 @@ class PipelineVersionResponse(BaseModel):
     version: int
     config: PipelineConfig
     created_at: datetime
+
+
+_DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+_DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+
+def resolve_pipeline_config(cfg: PipelineConfig, settings: "Settings") -> PipelineConfig:
+    """Apply env-configured provider model defaults when using the baseline default model."""
+    if cfg.llm_provider == "groq" and cfg.model == _DEFAULT_GROQ_MODEL and settings.groq_model:
+        return cfg.model_copy(update={"model": settings.groq_model})
+    if cfg.llm_provider == "gemini" and cfg.model == _DEFAULT_GEMINI_MODEL and settings.gemini_model:
+        return cfg.model_copy(update={"model": settings.gemini_model})
+    return cfg

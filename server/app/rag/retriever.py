@@ -98,6 +98,8 @@ class Retriever:
         try:
             cursor = await self.chunks_coll.aggregate(pipeline)
             docs = [doc async for doc in cursor]
+            if not docs:
+                return await self._dense_search_local(owner_id, project_id, query_vector, limit)
             return [
                 (doc, float(doc.get("score", 0.0)), idx)
                 for idx, doc in enumerate(docs, start=1)

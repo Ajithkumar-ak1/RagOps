@@ -150,3 +150,43 @@ def test_online_mode_requires_api_keys() -> None:
         build_embedding_provider(cfg)
     with pytest.raises(BadRequestError):
         build_llm_router(cfg)
+
+
+async def test_dense_search_falls_back_to_local_when_vector_search_returns_empty() -> None:
+    from unittest.mock import AsyncMock
+
+    from app.rag.retriever import Retriever
+
+    class _EmptyCursor:
+        def __aiter__(self) -> "_EmptyCursor":
+            return self
+
+        async def __anext__(self) -> dict[str, object]:
+            raise StopAsyncIteration
+
+    class _FakeChunksColl:
+        async def aggregate(self, pipeline: list[dict[str, object]]) -> _EmptyCursor:
+            return _EmptyCursor()
+
+        async def find_one(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    class _FakeDB:
+        def __getitem__(self, name: str) -> _FakeChunksColl:
+            return _FakeChunksColl()
+
+    cfg = Settings(
+        env="test",
+        jwt_secret="a" * 32,
+        fernet_key=Fernet.generate_key().decode("utf-8"),
+        offline_mode=True,
+    )
+    retriever = Retriever(_FakeDB(), cfg)  # type: ignore[arg-type]
+    local_chunk = {"_id": "c1", "document_id": "d1", "filename": "p1.txt", "content": "Zephyr"}
+    retriever.doc_repo.list_project_chunks = AsyncMock(return_value=[{**local_chunk, "embedding": [1.0, 0.0]}])  # type: ignore[method-assign]
+
+    results = await retriever._dense_search("u1", "p1", [1.0, 0.0], limit=3)
+    assert len(results) == 1
+    assert results[0][0]["_id"] == "c1"
+    assert results[0][1] == pytest.approx(1.0)
+    assert results[0][2] == 1

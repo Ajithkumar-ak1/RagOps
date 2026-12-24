@@ -86,10 +86,13 @@ class FakeCollection:
         return _FakeInsertResult(copy["_id"])
 
     async def find_one(
-        self, filt: dict[str, Any], sort: list[tuple[str, int]] | None = None
+        self,
+        filt: dict[str, Any],
+        projection: dict[str, Any] | None = None,
+        sort: list[tuple[str, int]] | None = None,
     ) -> dict[str, Any] | None:
         matches = [d for d in self.docs if _match(d, filt)]
-        if sort and matches:
+        if isinstance(sort, list) and matches:
             key, direction = sort[0]
             matches.sort(key=lambda d: d.get(key, ""), reverse=(direction == -1))
         return dict(matches[0]) if matches else None
@@ -132,13 +135,25 @@ class FakeCollection:
         return _FakeUpdateResult(count)
 
     async def find_one_and_update(
-        self, filt: dict[str, Any], update: dict[str, Any], return_document: bool = True
+        self,
+        filt: dict[str, Any],
+        update: dict[str, Any],
+        upsert: bool = False,
+        return_document: bool = True,
     ) -> dict[str, Any] | None:
         for d in self.docs:
             if _match(d, filt):
                 if "$set" in update:
                     d.update(update["$set"])
                 return dict(d)
+        if upsert:
+            new_doc = dict(filt)
+            if "$setOnInsert" in update:
+                new_doc.update(update["$setOnInsert"])
+            if "$set" in update:
+                new_doc.update(update["$set"])
+            await self.insert_one(new_doc)
+            return dict(new_doc)
         return None
 
     async def delete_one(self, filt: dict[str, Any]) -> _FakeDeleteResult:

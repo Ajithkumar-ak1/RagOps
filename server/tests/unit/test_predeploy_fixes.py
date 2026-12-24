@@ -11,7 +11,10 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 
-def test_production_config_rejects_missing_or_weak_secrets() -> None:
+def test_production_config_rejects_missing_or_weak_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MONGODB_URI", raising=False)
     valid_fernet = Fernet.generate_key().decode("utf-8")
     valid_jwt = "prod-jwt-secret-key-at-least-32-bytes-long!!"
 

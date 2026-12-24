@@ -103,8 +103,15 @@ class Retriever:
                 for idx, doc in enumerate(docs, start=1)
             ]
         except OperationFailure as exc:
-            # Standard local MongoDB (non-Atlas) does not support $vectorSearch.
-            if exc.code in {6047401, 40324, 59} or "vectorSearch" in str(exc):
+            # Standard local MongoDB (non-Atlas) does not support $vectorSearch,
+            # and Atlas Local may still be in INITIAL_SYNC right after index creation.
+            msg = str(exc)
+            if (
+                exc.code in {6047401, 40324, 59}
+                or "vectorSearch" in msg
+                or "INITIAL_SYNC" in msg
+                or "cannot query vector index" in msg
+            ):
                 return await self._dense_search_local(owner_id, project_id, query_vector, limit)
             raise
 

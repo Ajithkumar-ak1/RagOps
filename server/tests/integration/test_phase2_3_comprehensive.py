@@ -246,6 +246,7 @@ async def test_resumable_ingestion_corrupt_pdf_and_cascade_delete(
 class _AlwaysFailLLM(BaseLLMClient):
     def __init__(self, provider: str, status_code: int, is_transient: bool) -> None:
         self.provider = provider
+        self.provider_name = provider
         self.status_code = status_code
         self.is_transient = is_transient
         self.calls = 0
@@ -258,6 +259,7 @@ class _AlwaysFailLLM(BaseLLMClient):
         temperature: float,
         top_p: float,
         max_tokens: int,
+        json_mode: bool = False,
     ) -> LLMResult:
         self.calls += 1
         raise LLMProviderError(
